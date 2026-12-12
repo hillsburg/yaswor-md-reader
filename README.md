@@ -56,3 +56,7 @@ cargo build --release --locked
 ```
 
 项目用 [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) 解析 Markdown，通过 Win32 创建窗口，使用 DirectWrite 排版、Direct2D 绘制，图片解码交给 Windows Imaging Component。运行时无需浏览器内核或 WebView。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。版权所有 © 2026 hillsburg。

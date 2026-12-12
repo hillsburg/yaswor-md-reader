@@ -56,3 +56,7 @@ cargo build --release --locked
 ```
 
 Yaswor MD Reader uses [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) to parse Markdown, Win32 for the window, DirectWrite for text layout, Direct2D for rendering, and Windows Imaging Component for image decoding. It runs without a browser engine or WebView.
+
+## License
+
+Licensed under the [MIT License](LICENSE). Copyright © 2026 hillsburg.

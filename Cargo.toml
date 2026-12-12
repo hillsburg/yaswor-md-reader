@@ -2,6 +2,7 @@
 name = "yaswor-md-reader"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "打开即读的 Windows Markdown 阅读器"
 
