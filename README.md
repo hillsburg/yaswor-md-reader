@@ -4,7 +4,7 @@
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **891 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **927 KiB**，实际大小随工具链和构建配置变化。
 
 ## 打开文档
 
@@ -44,6 +44,8 @@
 ## 从源码构建
 
 在 Windows 上安装 Rust 稳定版及对应的 C/C++ 构建工具。MSVC 工具链需要 Visual Studio 的「使用 C++ 的桌面开发」工作负载和 Windows SDK。GNU 工具链需要确保 MinGW-w64 的 `dlltool.exe` 和 `as.exe` 在 `PATH` 中。
+
+构建时会将 `assets/yaswor.ico` 嵌入 EXE。请确保资源编译工具在 `PATH` 中。MSVC 可用 Windows SDK 的 `rc.exe` 或 `llvm-rc`。GNU 可用 MinGW-w64 的 `windres`，也可以使用 `llvm-rc` 配合 `llvm-cvtres` 或 `cvtres.exe`。
 
 在项目根目录运行以下命令。最后一条命令会用编译出的阅读器打开本文件。
 

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Yaswor MD Reader">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fffef3"/><stop offset="1" stop-color="#ffe9ba"/>
+    </linearGradient>
+    <linearGradient id="jade" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#73ffdb"/><stop offset="1" stop-color="#12bcae"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#16b6ac"/><stop offset="1" stop-color="#03777c"/>
+    </linearGradient>
+    <linearGradient id="silk" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ff944c"/><stop offset="1" stop-color="#ff4936"/>
+    </linearGradient>
+  </defs>
+  <path fill="#092f3c" d="M8 52 Q8 39 21 35 L60 23 Q71 20 80 29 L128 81 L176 29 Q185 20 196 23 L235 35 Q248 39 248 52 V219 Q248 237 231 232 L178 216 Q166 212 166 200 V162 L138 192 Q128 203 118 192 L90 162 V200 Q90 212 78 216 L25 232 Q8 237 8 219 Z"/>
+  <path fill="#0b8788" d="M20 51 L66 36 L78 95 V204 L20 220 Z"/>
+  <path fill="url(#paper)" d="M20 55 Q20 48 26 46 L66 34 V193 L20 208 Z"/>
+  <path fill="#075663" d="M66 34 L114 121 L78 149 L66 193 Z"/>
+  <path fill="url(#edge)" d="M190 34 L230 46 Q236 48 236 55 V220 L178 203 V127 Z"/>
+  <path fill="#084b58" d="M190 34 V193 L178 146 L151 131 Z"/>
+  <path fill="url(#paper)" d="M66 34 L128 100 L136 143 L128 185 L66 119 Z"/>
+  <path fill="url(#jade)" d="M128 100 L190 34 V119 L128 185 Z"/>
+  <path fill="#092f3c" d="M190 34 L228 45 V133 L209 116 L190 122 Z"/>
+  <path fill="url(#silk)" d="M190 34 L222 44 V117 L206 103 L190 109 Z"/>
+</svg>

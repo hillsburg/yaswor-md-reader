@@ -4,7 +4,7 @@
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **891 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **927 KiB**. File size varies with the toolchain and build settings.
 
 ## Open a document
 
@@ -44,6 +44,8 @@ The reader parses the full document when you open it and lays out only the text 
 ## Build from source
 
 Install stable Rust and the matching C/C++ build tools on Windows. For MSVC, install the **Desktop development with C++** workload in Visual Studio and the Windows SDK. For GNU, make sure MinGW-w64's `dlltool.exe` and `as.exe` are on your `PATH`.
+
+The build embeds `assets/yaswor.ico` in the EXE. Make sure the resource tools are on your `PATH`. For MSVC, use the Windows SDK's `rc.exe` or `llvm-rc`. For GNU, use MinGW-w64's `windres` or pair `llvm-rc` with either `llvm-cvtres` or `cvtres.exe`.
 
 Run these commands from the project root. The last command opens this English README in the newly built reader.
 

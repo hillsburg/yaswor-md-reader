@@ -65,17 +65,30 @@ fn run() -> windows::core::Result<()>
         let class_name = w!("YasworMdReader");
         let cursor = LoadCursorW(None, IDC_ARROW)?;
         let hand = LoadCursorW(None, IDC_HAND)?;
-        let klass = WNDCLASSW
+        // 资源编号与 assets/yaswor.rc 一致。分别加载标题栏和任务栏尺寸。
+        let icon = |width, height| -> windows::core::Result<HICON> {
+            let handle = LoadImageW(
+                Some(instance.into()), PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON,
+                GetSystemMetrics(width), GetSystemMetrics(height), LR_SHARED,
+            )?;
+            Ok(HICON(handle.0))
+        };
+        let klass = WNDCLASSEXW
         {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: cursor,
-            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            hIcon: icon(SM_CXICON, SM_CYICON)?,
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON)?,
             lpszClassName: class_name,
             ..Default::default()
         };
-        RegisterClassW(&klass);
+        if RegisterClassExW(&klass) == 0
+        {
+            return Err(windows::core::Error::from_win32());
+        }
 
         let app = Box::new(App
         {
