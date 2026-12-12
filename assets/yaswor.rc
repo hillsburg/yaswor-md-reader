@@ -1,1 +1,30 @@
 1 ICON "yaswor.ico"
+
+1 VERSIONINFO
+ FILEVERSION @NUMERIC@
+ PRODUCTVERSION @NUMERIC@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS 0x40004L
+ FILETYPE 1
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "hillsburg"
+            VALUE "FileDescription", "Lightweight Markdown Reader"
+            VALUE "FileVersion", "@VERSION@.0"
+            VALUE "InternalName", "yaswor-md-reader"
+            VALUE "LegalCopyright", "Copyright (c) 2026 hillsburg"
+            VALUE "OriginalFilename", "yaswor-md-reader.exe"
+            VALUE "ProductName", "Yaswor MD Reader"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,10 +1,19 @@
-# Yaswor MD Reader
+# <img src="assets/yaswor.png" width="40" alt=""> Yaswor MD Reader
 
 [简体中文](README.md) · **English**
+
+[![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
+![Version](https://img.shields.io/badge/version-0.1.0-153944)
+![Size](https://img.shields.io/badge/GNU-927_KiB-087e80)
+[![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
 The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **927 KiB**. File size varies with the toolchain and build settings.
+
+**[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
+
+![Yaswor MD Reader showing bilingual shortcuts and a PowerShell example](assets/preview.png)
 
 ## Open a document
 

@@ -1,0 +1,69 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - name: Check out the exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $format = if ($env:GITHUB_SHA.Length -eq 64) { 'sha256' } else { 'sha1' }
+          git init "--object-format=$format"
+          git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --depth=1 origin $env:GITHUB_SHA
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected commit' }
+
+      - name: Test and package Windows x64
+        env:
+          CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Windows SDK resource compiler not found' }
+          $env:Path = "$($sdk.DirectoryName);$env:Path"
+          rustup default stable-x86_64-pc-windows-msvc
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = 'v' + (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          }
+          ./scripts/package.ps1 -Tag $tag
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: target/dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-x64
+          path: dist
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "dist/$GITHUB_REF_NAME"
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Yaswor MD Reader $GITHUB_REF_NAME" --generate-notes \
+            --notes "Windows x64 · Download the EXE and run it directly. 无需安装，下载 EXE 后直接运行。" \
+            "yaswor-md-reader-$GITHUB_REF_NAME-windows-x64.exe" LICENSES.txt SHA256SUMS.txt

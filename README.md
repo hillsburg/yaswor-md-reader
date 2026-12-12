@@ -1,10 +1,19 @@
-# Yaswor MD Reader
+# <img src="assets/yaswor.png" width="40" alt=""> Yaswor MD Reader
 
 **简体中文** · [English](README.en.md)
+
+[![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
+![版本](https://img.shields.io/badge/版本-0.1.0-153944)
+![体积](https://img.shields.io/badge/GNU-927_KiB-087e80)
+[![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
 程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **927 KiB**，实际大小随工具链和构建配置变化。
+
+**[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
+
+![Yaswor MD Reader 中的中英文快捷键和 PowerShell 示例](assets/preview.png)
 
 ## 打开文档
 
