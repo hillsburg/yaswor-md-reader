@@ -72,6 +72,7 @@ struct Hit
     glyph: Option<Caret>,
 }
 
+#[derive(Default)]
 struct Laid
 {
     y: f32,
@@ -116,6 +117,7 @@ pub struct Painter
     generation: u64,
     cached: Vec<usize>,
     laid: Vec<Laid>,
+    layout_range: std::ops::Range<usize>,
     dpi: f32,
     px_w: u32,
     px_h: u32,
@@ -170,6 +172,7 @@ impl Painter
                 generation: 0,
                 cached: Vec::new(),
                 laid: Vec::new(),
+                layout_range: 0..0,
                 dpi: 96.0,
                 px_w: 1,
                 px_h: 1,
@@ -199,6 +202,7 @@ impl Painter
     {
         self.px_w = width.max(1);
         self.px_h = height.max(1);
+        let old_dpi = self.dpi;
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 };
         if dpi > 0.0
         {
@@ -210,7 +214,7 @@ impl Painter
             return;
         }
         let column = self.view().col;
-        if (column - self.laid_col).abs() > 0.5 || self.laid.len() != self.blocks.len()
+        if (column - self.laid_col).abs() > 0.5 || self.laid.len() != self.blocks.len() || old_dpi != self.dpi
         {
             if let Err(error) = self.rebuild()
             {
@@ -219,7 +223,7 @@ impl Painter
         }
         else
         {
-            self.reflow();
+            self.scroll_by(0.0);
         }
     }
 
@@ -235,6 +239,8 @@ impl Painter
             .collect();
         self.blocks = blocks;
         self.laid.clear();
+        self.layout_range = 0..0;
+        self.total_h = 0.0;
         self.anchor = None;
         self.caret = None;
         self.scroll_y = 0.0;
@@ -309,12 +315,11 @@ impl Painter
             else { self.jobs[index] = None; }
         }
         else { self.jobs[index] = None; }
-        let first = self.laid.partition_point(|l| l.y + l.height <= self.scroll_y);
-        let old_y = self.laid.get(first).map(|l| l.y);
-        self.reflow();
-        if let Some(y) = old_y
+        if index < self.laid.len()
         {
-            self.scroll_by(self.laid[first].y - y);
+            let anchor = self.reading_position();
+            self.position_blocks(index..index + 1);
+            self.restore_position(anchor);
         }
     }
 
@@ -327,6 +332,11 @@ impl Painter
                 self.report(hwnd, &error);
                 return;
             }
+        }
+        if let Err(error) = self.prepare_view()
+        {
+            self.report(hwnd, &error);
+            return;
         }
         self.schedule_image(hwnd);
         if let Err(error) = self.paint_inner()
@@ -375,11 +385,7 @@ impl Painter
         {
             return false;
         };
-        if let Some(laid) = self.laid.get(index)
-        {
-            self.scroll_y = (laid.y - 12.0).clamp(0.0, self.max_scroll());
-        }
-        true
+        self.jump_to(index, None)
     }
 
     pub fn copy_text(&self) -> Option<String>
@@ -653,19 +659,9 @@ impl Painter
         {
             return Ok(());
         }
-        let ratio = if self.total_h > 1.0
-        {
-            self.scroll_y / self.total_h
-        }
-        else
-        {
-            0.0
-        };
         self.scale = scale;
-        self.fonts = None;
-        self.rebuild()?;
-        self.scroll_y = (ratio * self.total_h).clamp(0.0, self.max_scroll());
-        Ok(())
+        self.fonts = Some(self.make_fonts()?);
+        self.rebuild()
     }
 
     fn paint_inner(&mut self) -> WinResult<()>
@@ -1087,90 +1083,147 @@ impl Painter
         })
     }
 
+    // 用首个可见块及块内比例定位，避免上方的估算高度变化把正文推离视口。
+    fn reading_position(&self) -> (usize, f32, bool)
+    {
+        let index = self.laid.partition_point(|l| l.y + l.height <= self.scroll_y);
+        let fraction = self.laid.get(index).map_or(0.0, |l| {
+            ((self.scroll_y - l.y) / l.height.max(1.0)).max(0.0)
+        });
+        (index, fraction, self.scroll_y > 0.0 && self.scroll_y >= self.max_scroll())
+    }
+
+    fn restore_position(&mut self, (index, fraction, bottom): (usize, f32, bool))
+    {
+        if bottom
+        {
+            self.scroll_edge(true);
+        }
+        else if self.scroll_y >= DOC_TOP
+        {
+            if let Some(l) = self.laid.get(index)
+            {
+                self.scroll_y = l.y + fraction * l.height;
+            }
+        }
+        self.scroll_by(0.0);
+    }
+
     fn rebuild(&mut self) -> WinResult<()>
     {
-        let Some(fonts) = self.fonts.as_ref() else
+        let anchor = self.reading_position();
+        let col = self.view().col;
+        self.layout_range = 0..0;
+        self.laid.clear();
+        for block in &self.blocks
         {
-            return Ok(());
-        };
-        let view = self.view();
-        let link = self.brushes.as_ref().map(|brushes| brushes.link.clone());
-        let mut y = DOC_TOP;
-        let mut laid = Vec::with_capacity(self.blocks.len());
-        for (index, block) in self.blocks.iter().enumerate()
-        {
-            let (pad_top, pad_bottom) = spacing(block.kind);
             let indent = block.indent as f32 * 22.0 + if block.quoted { 16.0 } else { 0.0 };
-            let inner = if matches!(block.kind, Kind::Code) { 10.0 } else { 0.0 };
-            let width = (view.col - indent - inner * 2.0).max(40.0);
-            let format = format_for(fonts, block);
-            let layout = layout_block(&self.dwrite, block, format, width, self.scale, link.as_ref())?;
-            let text_h = match layout.as_ref()
+            let text_h = estimate_height(block, col - indent, self.scale);
+            self.laid.push(Laid { indent, text_h, ..Default::default() });
+        }
+        self.laid_col = col;
+        self.position_blocks(0..self.laid.len());
+        self.restore_position(anchor);
+        self.prepare_view()
+    }
+
+    // 保留视口及上下各一屏的 DirectWrite 对象。离开缓存的段落仍保留实测高度。
+    fn prepare_view(&mut self) -> WinResult<()>
+    {
+        self.prepare_at(self.reading_position())
+    }
+
+    fn prepare_at(&mut self, anchor: (usize, f32, bool)) -> WinResult<()>
+    {
+        let Some(fonts) = self.fonts.as_ref() else { return Ok(()) };
+        if self.laid.is_empty() { return Ok(()); }
+        let view = self.view();
+        // 在文末从最后一块向上量，避免估算偏小导致最后几块没有排版。
+        let last = self.laid.len() - 1;
+        let pivot = if anchor.2 { last } else { anchor.0.min(last) };
+        let link = self.brushes.as_ref().map(|b| &b.link);
+        let mut changed = false;
+        let mut measure = |index: usize| -> WinResult<f32> {
+            let line = &mut self.laid[index];
+            let block = &self.blocks[index];
+            if line.layout.is_none() && !block.utf16.is_empty()
             {
-                Some(layout) => unsafe
+                let inner = if block.kind == Kind::Code { 20.0 } else { 0.0 };
+                let width = (view.col - line.indent - inner).max(40.0);
+                let layout = layout_block(&self.dwrite, block, format_for(fonts, block), width, self.scale, link)?;
+                if let Some(layout) = layout
                 {
                     let mut metrics = DWRITE_TEXT_METRICS::default();
-                    layout.GetMetrics(&mut metrics)?;
-                    metrics.height
-                },
-                None => 0.0,
-            };
-            let (image_w, image_h) = self.image_dip(index, view.col - indent);
-            let caption_gap = if image_h > 0.0 && text_h > 0.0 { 6.0 } else { 0.0 };
-            let text_y = pad_top + inner + image_h + caption_gap;
-            let height = text_y + text_h + inner + pad_bottom;
-            laid.push(Laid
-            {
-                y,
-                height,
-                text_y,
-                text_h,
-                image_y: pad_top,
-                image_w,
-                image_h,
-                indent,
-                layout,
-            });
-            y += height;
+                    unsafe { layout.GetMetrics(&mut metrics)?; }
+                    changed |= line.text_h != metrics.height;
+                    line.height += metrics.height - line.text_h;
+                    line.text_h = metrics.height;
+                    line.layout = Some(layout);
+                }
+            }
+            Ok(line.height)
+        };
+        let height = measure(pivot)?;
+        let mut start = pivot;
+        let mut end = pivot + 1;
+        let mut above = if anchor.2 { height } else { height * anchor.1 };
+        let mut below = height * (1.0 - anchor.1);
+        let margin = if anchor.2 { view.view_h * 2.0 } else { view.view_h };
+        while start > 0 && above < margin
+        {
+            start -= 1;
+            above += measure(start)?;
         }
-        self.total_h = y + DOC_BOTTOM;
-        self.laid = laid;
-        self.laid_col = view.col;
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        while end < self.blocks.len() && below < view.view_h * 2.0
+        {
+            below += measure(end)?;
+            end += 1;
+        }
+        let range = start..end;
+        for index in self.layout_range.clone()
+        {
+            if !range.contains(&index) { self.laid[index].layout = None; }
+        }
+        self.layout_range = range.clone();
+        if changed
+        {
+            self.position_blocks(range);
+            self.restore_position(anchor);
+        }
         Ok(())
     }
 
-    /// 图片高度变化后重算纵向位置，文字排版保持不动。
-    fn reflow(&mut self)
+    // 只计算发生变化的块。后续块统一平移，不再重复计算图片和间距。
+    fn position_blocks(&mut self, range: std::ops::Range<usize>)
     {
-        if self.laid.len() != self.blocks.len()
+        let mut y = if range.start == 0 { DOC_TOP } else { self.laid[range.start].y };
+        let end = range.end;
+        for index in range
         {
-            return;
-        }
-        let view = self.view();
-        let mut y = DOC_TOP;
-        for index in 0..self.laid.len()
-        {
-            let block = &self.blocks[index];
-            let (pad_top, pad_bottom) = spacing(block.kind);
-            let indent = self.laid[index].indent;
-            let inner = if matches!(block.kind, Kind::Code) { 10.0 } else { 0.0 };
-            let text_h = self.laid[index].text_h;
-            let (image_w, image_h) = self.image_dip(index, view.col - indent);
-            let caption_gap = if image_h > 0.0 && text_h > 0.0 { 6.0 } else { 0.0 };
-            let text_y = pad_top + inner + image_h + caption_gap;
-            let height = text_y + text_h + inner + pad_bottom;
+            let kind = self.blocks[index].kind;
+            let (pad_top, pad_bottom) = spacing(kind);
+            let inner = if kind == Kind::Code { 10.0 } else { 0.0 };
+            let (image_w, image_h) = self.image_dip(index, self.laid_col - self.laid[index].indent);
             let laid = &mut self.laid[index];
+            let gap = if image_h > 0.0 && laid.text_h > 0.0 { 6.0 } else { 0.0 };
             laid.y = y;
-            laid.height = height;
-            laid.text_y = text_y;
+            laid.text_y = pad_top + inner + image_h + gap;
+            laid.height = laid.text_y + laid.text_h + inner + pad_bottom;
             laid.image_y = pad_top;
             laid.image_w = image_w;
             laid.image_h = image_h;
-            y += height;
+            y += laid.height;
         }
-        self.total_h = y + DOC_BOTTOM;
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        if let Some(next) = self.laid.get(end)
+        {
+            let delta = y - next.y;
+            if delta != 0.0
+            {
+                for line in &mut self.laid[end..] { line.y += delta; }
+                self.total_h += delta;
+            }
+        }
+        else { self.total_h = y + DOC_BOTTOM; }
     }
 
     fn image_dip(&self, index: usize, max_width: f32) -> (f32, f32)
@@ -1398,14 +1451,30 @@ impl Painter
         None
     }
 
+    // 从目标块开始实测，再按更新后的坐标跳转。长代码块需要定位到匹配行。
+    fn jump_to(&mut self, index: usize, pos: Option<u32>) -> bool
+    {
+        if index >= self.laid.len() || self.prepare_at((index, 0.0, false)).is_err()
+        {
+            return false;
+        }
+        let line = &self.laid[index];
+        let offset = match (pos, &line.layout)
+        {
+            (Some(start), Some(layout)) => hit_range(layout, start, 1, 0.0, 0.0)
+                .ok().and_then(|hits| hits.first().map(|hit| hit.top + line.text_y))
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        self.scroll_y = (line.y + offset - 16.0).clamp(0.0, self.max_scroll());
+        true
+    }
+
     fn apply_found(&mut self, block: usize, start: u32, end: u32)
     {
         self.anchor = Some(Caret { block, pos: start });
         self.caret = Some(Caret { block, pos: end });
-        if let Some(laid) = self.laid.get(block)
-        {
-            self.scroll_y = (laid.y - 16.0).clamp(0.0, self.max_scroll());
-        }
+        self.jump_to(block, Some(start));
         self.find_miss = false;
     }
 
@@ -1437,6 +1506,26 @@ fn classify_image(base: Option<&Path>, block: &Block) -> Option<ImageJob>
     let path = crate::local_path(base, block.image_dest.as_deref()?.trim())?;
     if !crate::is_image(&path) { return None; }
     Some(ImageJob { path, original: None, bitmap: None, bytes: 0 })
+}
+
+// 首屏以外先按平均字宽估算行数。代码块额外计入显式换行。
+fn estimate_height(block: &Block, width: f32, scale: f32) -> f32
+{
+    if block.utf16.is_empty() { return 0.0; }
+    let size = match block.kind
+    {
+        Kind::Heading(1) => 28.0,
+        Kind::Heading(2) => 22.0,
+        Kind::Code => 15.0,
+        _ => 17.0,
+    } * scale;
+    let columns = (width.max(40.0) / (size * 0.65)).max(1.0);
+    let mut rows = (block.utf16.len() as f32 / columns).ceil();
+    if block.kind == Kind::Code
+    {
+        rows = rows.max(block.text.lines().count() as f32);
+    }
+    rows * size * 1.35
 }
 
 fn spacing(kind: Kind) -> (f32, f32)
@@ -1742,6 +1831,110 @@ mod tests
 {
     use super::*;
     use crate::document::parse;
+
+    #[test]
+    #[ignore = "手动比较长文档的解析与首屏排版耗时"]
+    fn long_document_timings() -> WinResult<()>
+    {
+        let mut p = Painter::new()?;
+        p.px_w = 1080;
+        p.px_h = 760;
+        p.fonts = Some(p.make_fonts()?);
+        let source = "## 示例 Heading\n\n正文 **bold** [link](readme.md) 测试中文换行与 English text.\n\n- item one\n- item two\n\n".repeat(5000);
+        for _ in 0..3
+        {
+            p.set_document(Vec::new(), None);
+            let start = std::time::Instant::now();
+            let blocks = parse(&source);
+            let parse_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let start = std::time::Instant::now();
+            p.set_document(blocks, None);
+            let layout_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let layouts = p.laid.iter().filter(|l| l.layout.is_some()).count();
+            println!("{} blocks, parse {parse_ms:.2} ms, layout {layout_ms:.2} ms, {layouts} layouts", p.blocks.len());
+        }
+        Ok(())
+    }
+
+    fn long_reader(source: &str) -> WinResult<Painter>
+    {
+        let mut p = Painter::new()?;
+        p.px_w = 840;
+        p.px_h = 580;
+        p.fonts = Some(p.make_fonts()?);
+        p.set_document(parse(source), None);
+        Ok(p)
+    }
+
+    #[test]
+    fn scrolling_evicts_distant_layouts_and_keeps_the_view_filled() -> WinResult<()>
+    {
+        let mut p = long_reader(&"混合段落 **bold**\n\n- test\n\n".repeat(3000))?;
+        for ratio in [0.0, 0.6, 1.0, 0.2, 0.0]
+        {
+            p.scroll_y = p.max_scroll() * ratio;
+            p.prepare_view()?;
+            let mut count = 0;
+            for (i, l) in p.laid.iter().enumerate()
+            {
+                if l.y + l.height > p.scroll_y && l.y < p.scroll_y + p.view().view_h
+                {
+                    assert!(l.layout.is_some(), "missing layout {i}");
+                }
+                count += usize::from(l.layout.is_some());
+            }
+            assert!(count > 0 && count < 120);
+            if ratio == 1.0
+            {
+                assert_eq!(p.scroll_y, p.max_scroll());
+                assert!(p.laid[0].layout.is_none());
+                assert!(p.laid.last().unwrap().layout.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn end_measures_from_last_block_even_when_lines_wrap_more_than_estimated() -> WinResult<()>
+    {
+        let mut p = long_reader(&"一行\n\n".repeat(500))?;
+        p.px_w = 280;
+        p.rebuild()?;
+        // 模拟未访问区域的低估，文末应在第一次绘制前完成排版。
+        for line in &mut p.laid[300..] { line.text_h = 0.1; }
+        p.position_blocks(300..p.laid.len());
+        p.scroll_edge(true);
+        p.prepare_view()?;
+        assert_eq!(p.scroll_y, p.max_scroll());
+        assert!(p.laid.last().unwrap().layout.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn jump_zoom_resize_and_search_across_uncached_blocks() -> WinResult<()>
+    {
+        let body = "普通段落\n\n".repeat(1000);
+        let code = "println!();\n".repeat(120);
+        let mut p = long_reader(&format!("{body}## Destination\n\n{body}\x60\x60\x60\n{code}needle\n\x60\x60\x60\n\n{body}"))?;
+        assert!(p.scroll_to_anchor("destination"));
+        assert!((p.laid[1000].y - p.scroll_y - 16.0).abs() < 0.1);
+        let old_height = p.laid[1000].text_h;
+        let index = p.reading_position().0;
+        p.set_scale(1.5)?;
+        assert!(p.laid[1000].text_h > old_height);
+        assert_eq!(index, p.reading_position().0);
+        p.px_w = 460;
+        p.rebuild()?;
+        assert_eq!(index, p.reading_position().0);
+        p.find_toggle();
+        p.find_paste("needle");
+        assert!(p.find_next());
+        assert_eq!(p.copy_text().as_deref(), Some("needle"));
+        let code_block = &p.laid[2001];
+        assert!(p.scroll_y > code_block.y + p.view().view_h);
+        assert!(code_block.y + code_block.height - p.scroll_y < p.view().view_h);
+        Ok(())
+    }
 
     #[test]
     fn search_maps_lowercase_expansion_to_original_utf16()

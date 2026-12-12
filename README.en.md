@@ -4,7 +4,7 @@
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **888 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **891 KiB**. File size varies with the toolchain and build settings.
 
 ## Open a document
 
@@ -32,6 +32,8 @@ The reader is read-only. After saving changes in your editor, press `Ctrl + R` t
 | Copy selected text | `Ctrl + C` |
 
 ## Formats and images
+
+The reader parses the full document when you open it and lays out only the text on and near the screen. The scrollbar may adjust slightly as you scroll and measured paragraph heights replace estimates. Search and heading links can take you directly to sections you haven't visited yet.
 
 - The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks. Tables appear as rows of plain text.
 - It reads UTF-8 and UTF-16 LE with a byte order mark (BOM). For files without a BOM, it tries GBK if UTF-8 decoding fails.

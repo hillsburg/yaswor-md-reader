@@ -493,6 +493,7 @@ impl App
             Ok(text) =>
             {
                 let blocks = document::parse(&text);
+                drop(text);
                 let base = path.parent();
                 self.painter.set_document(blocks, base);
                 self.path = Some(path.to_path_buf());
@@ -572,7 +573,9 @@ fn read_text(path: &Path) -> Result<String, String>
     let bytes = std::fs::read(path).map_err(|error| format!("打不开文件：{error}"))?;
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
     {
-        return String::from_utf8(bytes[3..].to_vec()).map_err(|_| "UTF-8 内容无法解码".to_string());
+        let mut text = String::from_utf8(bytes).map_err(|_| "UTF-8 内容无法解码".to_string())?;
+        text.drain(..3);
+        return Ok(text);
     }
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() % 2 == 0
     {
