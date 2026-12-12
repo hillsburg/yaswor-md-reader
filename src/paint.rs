@@ -1,0 +1,1777 @@
+//! 把文档画到窗口上。
+//!
+//! 字形走 DirectWrite，合成走 Direct2D。这两套都是系统组件，
+//! 进程起来就能画，不用再加载浏览器或者显卡抽象层。
+
+use std::path::{Path, PathBuf};
+
+use windows::{
+    core::{w, IUnknown, Interface, Result as WinResult, BOOL, PCWSTR},
+    Win32::Foundation::D2DERR_RECREATE_TARGET,
+    Win32::Graphics::Direct2D::{
+        Common::*,
+        *,
+    },
+    Win32::Graphics::DirectWrite::*,
+    Win32::Graphics::Dxgi::Common::*,
+};
+use windows_numerics::Vector2;
+
+use crate::document::{Block, Kind};
+use crate::image_decode::{Decoder, CpuImage};
+use crate::util::{dip_to_px, heading_key, px_to_dip};
+
+const DOC_TOP: f32 = 28.0;
+const DOC_BOTTOM: f32 = 48.0;
+const COLUMN_MAX: f32 = 760.0;
+const MARGIN: f32 = 36.0;
+const GUTTER: f32 = 14.0;
+const FIND_H: f32 = 42.0;
+
+/// 指针事件处理完后，窗口过程要做的事。
+pub struct PointerEffect
+{
+    pub capture: bool,
+    pub redraw: bool,
+    pub link: Option<String>,
+    pub image: Option<PathBuf>,
+}
+
+struct Fonts
+{
+    body: IDWriteTextFormat,
+    heading: Vec<IDWriteTextFormat>,
+    code: IDWriteTextFormat,
+    caption: IDWriteTextFormat,
+    hint: IDWriteTextFormat,
+}
+
+struct Brushes
+{
+    text: ID2D1SolidColorBrush,
+    muted: ID2D1SolidColorBrush,
+    code_bg: ID2D1SolidColorBrush,
+    quote: ID2D1SolidColorBrush,
+    link: ID2D1SolidColorBrush,
+    select: ID2D1SolidColorBrush,
+    rule: ID2D1SolidColorBrush,
+    thumb: ID2D1SolidColorBrush,
+    find_bg: ID2D1SolidColorBrush,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Caret
+{
+    block: usize,
+    pos: u32,
+}
+
+struct Hit
+{
+    insertion: Caret,
+    glyph: Option<Caret>,
+}
+
+struct Laid
+{
+    y: f32,
+    height: f32,
+    text_y: f32,
+    text_h: f32,
+    image_y: f32,
+    image_w: f32,
+    image_h: f32,
+    indent: f32,
+    layout: Option<IDWriteTextLayout>,
+}
+
+struct ImageJob
+{
+    path: PathBuf,
+    original: Option<(u32, u32)>,
+    bitmap: Option<ID2D1Bitmap>,
+    bytes: usize,
+}
+
+struct View
+{
+    width: f32,
+    view_h: f32,
+    col: f32,
+    origin_x: f32,
+}
+
+/// 一篇文档的排版和绘制状态。只在界面线程使用。
+pub struct Painter
+{
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brushes: Option<Brushes>,
+    fonts: Option<Fonts>,
+    blocks: Vec<Block>,
+    jobs: Vec<Option<ImageJob>>,
+    decoder: Option<Decoder>,
+    loading: Option<(u64, usize)>,
+    generation: u64,
+    cached: Vec<usize>,
+    laid: Vec<Laid>,
+    dpi: f32,
+    px_w: u32,
+    px_h: u32,
+    scale: f32,
+    scroll_y: f32,
+    total_h: f32,
+    laid_col: f32,
+    anchor: Option<Caret>,
+    caret: Option<Caret>,
+    selecting: bool,
+    press_x: f32,
+    press_y: f32,
+    press_moved: bool,
+    press_link: Option<String>,
+    press_image: Option<PathBuf>,
+    scroll_grab: Option<f32>,
+    find_open: bool,
+    find_query: String,
+    find_miss: bool,
+    hover_link: bool,
+    paint_error_shown: bool,
+}
+
+impl Painter
+{
+    pub fn new() -> WinResult<Self>
+    {
+        unsafe
+        {
+            // 文件对话框使用 STA，图片解码线程单独初始化 COM。
+            let _ = co_initialize();
+            let options = D2D1_FACTORY_OPTIONS
+            {
+                debugLevel: D2D1_DEBUG_LEVEL_NONE,
+            };
+            let d2d: ID2D1Factory = D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                Some(&options as *const _),
+            )?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            Ok(Self
+            {
+                d2d,
+                dwrite,
+                rt: None,
+                brushes: None,
+                fonts: None,
+                blocks: Vec::new(),
+                jobs: Vec::new(),
+                decoder: None,
+                loading: None,
+                generation: 0,
+                cached: Vec::new(),
+                laid: Vec::new(),
+                dpi: 96.0,
+                px_w: 1,
+                px_h: 1,
+                scale: 1.0,
+                scroll_y: 0.0,
+                total_h: 0.0,
+                laid_col: 0.0,
+                anchor: None,
+                caret: None,
+                selecting: false,
+                press_x: 0.0,
+                press_y: 0.0,
+                press_moved: false,
+                press_link: None,
+                press_image: None,
+                scroll_grab: None,
+                find_open: false,
+                find_query: String::new(),
+                find_miss: false,
+                hover_link: false,
+                paint_error_shown: false,
+            })
+        }
+    }
+
+    pub fn resize(&mut self, hwnd: windows::Win32::Foundation::HWND, width: u32, height: u32)
+    {
+        self.px_w = width.max(1);
+        self.px_h = height.max(1);
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 };
+        if dpi > 0.0
+        {
+            self.dpi = dpi;
+        }
+        if let Err(error) = self.ensure_target(hwnd)
+        {
+            self.report(hwnd, &error);
+            return;
+        }
+        let column = self.view().col;
+        if (column - self.laid_col).abs() > 0.5 || self.laid.len() != self.blocks.len()
+        {
+            if let Err(error) = self.rebuild()
+            {
+                self.report(hwnd, &error);
+            }
+        }
+        else
+        {
+            self.reflow();
+        }
+    }
+
+    pub fn set_document(&mut self, blocks: Vec<Block>, base: Option<&Path>)
+    {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached.clear();
+        self.selecting = false;
+        self.hover_link = false;
+        self.jobs = blocks
+            .iter()
+            .map(|block| classify_image(base, block))
+            .collect();
+        self.blocks = blocks;
+        self.laid.clear();
+        self.anchor = None;
+        self.caret = None;
+        self.scroll_y = 0.0;
+        self.find_miss = false;
+        self.laid_col = 0.0;
+        if self.px_w > 1
+        {
+            let _ = self.rebuild();
+        }
+    }
+
+    // 只保留视口及上下半屏的位图。滚出缓存后仍保留尺寸，避免滚动条跳动。
+    fn schedule_image(&mut self, hwnd: windows::Win32::Foundation::HWND)
+    {
+        if self.loading.is_some() || self.rt.is_none() { return; }
+        let top = self.scroll_y;
+        let h = self.view().view_h;
+        let first = self.laid.partition_point(|l| l.y + l.height < top - h * 0.5);
+        let end = self.laid.partition_point(|l| l.y <= top + h * 1.5);
+        let visible = self.laid.partition_point(|l| l.y + l.height < top);
+        let mut budget = 64 * 1024 * 1024;
+        let mut next = None;
+        let mut keep = visible..visible;
+        // 从视口顶部向下，再向上预取。按同一优先顺序分配预算，避免反复淘汰和加载。
+        for i in (visible..end).chain((first..visible).rev())
+        {
+            let Some(job) = &self.jobs[i] else { continue };
+            let bytes = if job.bitmap.is_some() { job.bytes } else { crate::image_decode::MAX_BYTES };
+            if bytes > budget { break; }
+            budget -= bytes;
+            keep.start = keep.start.min(i);
+            keep.end = keep.end.max(i + 1);
+            if next.is_none() && job.bitmap.is_none()
+            {
+                next = Some((i, job.path.clone()));
+            }
+        }
+        self.cached.retain(|&i| {
+            if keep.contains(&i) { return true; }
+            if let Some(job) = &mut self.jobs[i] { job.bitmap = None; }
+            false
+        });
+        let Some((index, path)) = next else { return };
+        if self.decoder.is_none() { self.decoder = Decoder::start(hwnd); }
+        let Some(decoder) = &self.decoder else { return };
+        if decoder.requests.send(path).is_ok()
+        {
+            self.loading = Some((self.generation, index));
+        }
+    }
+
+    pub fn finish_image(&mut self)
+    {
+        let Some(decoder) = &self.decoder else { return };
+        let Ok(result) = decoder.results.try_recv() else { return };
+        let Some((generation, index)) = self.loading.take() else { return };
+        if generation != self.generation { return; }
+        let prior = self.image_px(index);
+        if let Some(image) = result
+        {
+            if let Some(bitmap) = self.upload(&image)
+            {
+                if let Some(job) = &mut self.jobs[index]
+                {
+                    job.original = Some(image.original);
+                    job.bytes = image.pixels.len();
+                    job.bitmap = Some(bitmap);
+                    self.cached.push(index);
+                    if prior == job.original { return; }
+                }
+            }
+            else { self.jobs[index] = None; }
+        }
+        else { self.jobs[index] = None; }
+        let first = self.laid.partition_point(|l| l.y + l.height <= self.scroll_y);
+        let old_y = self.laid.get(first).map(|l| l.y);
+        self.reflow();
+        if let Some(y) = old_y
+        {
+            self.scroll_by(self.laid[first].y - y);
+        }
+    }
+
+    pub fn paint(&mut self, hwnd: windows::Win32::Foundation::HWND)
+    {
+        if self.rt.is_none()
+        {
+            if let Err(error) = self.ensure_target(hwnd).and_then(|_| self.rebuild())
+            {
+                self.report(hwnd, &error);
+                return;
+            }
+        }
+        self.schedule_image(hwnd);
+        if let Err(error) = self.paint_inner()
+        {
+            self.report(hwnd, &error);
+        }
+        if self.rt.is_none() { crate::invalidate(hwnd); }
+    }
+
+    pub fn scroll_by(&mut self, delta_dip: f32)
+    {
+        self.scroll_y = (self.scroll_y + delta_dip).clamp(0.0, self.max_scroll());
+    }
+
+    pub fn page(&mut self, direction: f32)
+    {
+        let step = (self.view().view_h - 48.0).max(80.0);
+        self.scroll_by(direction * step);
+    }
+
+    pub fn scroll_edge(&mut self, to_end: bool)
+    {
+        self.scroll_y = if to_end { self.max_scroll() } else { 0.0 };
+    }
+
+    pub fn zoom(&mut self, steps: f32)
+    {
+        let _ = self.set_scale(self.scale + steps * 0.1);
+    }
+
+    pub fn zoom_reset(&mut self)
+    {
+        let _ = self.set_scale(1.0);
+    }
+
+    pub fn scroll_to_anchor(&mut self, anchor: &str) -> bool
+    {
+        let key = heading_key(anchor);
+        if key.is_empty()
+        {
+            return false;
+        }
+        let Some(index) = self.blocks.iter().position(|block| {
+            matches!(block.kind, Kind::Heading(_)) && heading_key(&block.text) == key
+        }) else
+        {
+            return false;
+        };
+        if let Some(laid) = self.laid.get(index)
+        {
+            self.scroll_y = (laid.y - 12.0).clamp(0.0, self.max_scroll());
+        }
+        true
+    }
+
+    pub fn copy_text(&self) -> Option<String>
+    {
+        let (start, end) = self.ordered_carets()?;
+        if start == end
+        {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for index in start.block..=end.block
+        {
+            let Some((from, to)) = self.span_in(index, start, end) else
+            {
+                continue;
+            };
+            let block = &self.blocks[index];
+            let from = from as usize;
+            let to = (to as usize).min(block.utf16.len());
+            if from < to
+            {
+                parts.push(String::from_utf16_lossy(&block.utf16[from..to]));
+            }
+        }
+        if parts.is_empty()
+        {
+            None
+        }
+        else
+        {
+            Some(parts.join("\n"))
+        }
+    }
+
+    pub fn select_all(&mut self)
+    {
+        if self.blocks.is_empty()
+        {
+            return;
+        }
+        self.anchor = Some(Caret { block: 0, pos: 0 });
+        let last = self.blocks.len() - 1;
+        self.caret = Some(Caret
+        {
+            block: last,
+            pos: self.blocks[last].utf16.len() as u32,
+        });
+    }
+
+    pub fn select_word_at(&mut self, x_px: f32, y_px: f32)
+    {
+        let view = self.view();
+        let x = px_to_dip(x_px, self.dpi);
+        let y = px_to_dip(y_px, self.dpi);
+        let Some(caret) = self.hit_at(x, y, &view).and_then(|hit| hit.glyph) else
+        {
+            return;
+        };
+        let block = &self.blocks[caret.block];
+        let (from, to) = word_bounds(&block.utf16, caret.pos);
+        self.anchor = Some(Caret { block: caret.block, pos: from });
+        self.caret = Some(Caret { block: caret.block, pos: to });
+    }
+
+    pub fn pointer_down(&mut self, x_px: f32, y_px: f32) -> PointerEffect
+    {
+        let view = self.view();
+        let x = px_to_dip(x_px, self.dpi);
+        let y = px_to_dip(y_px, self.dpi);
+        self.press_x = x;
+        self.press_y = y;
+        self.press_moved = false;
+        self.press_link = None;
+        self.press_image = None;
+        self.selecting = false;
+        self.scroll_grab = None;
+
+        if self.on_thumb_column(x, &view)
+        {
+            if let Some((thumb_y, thumb_h)) = self.thumb(&view)
+            {
+                if y >= thumb_y && y <= thumb_y + thumb_h
+                {
+                    self.scroll_grab = Some(y - thumb_y);
+                }
+                else if y < thumb_y
+                {
+                    self.page(-1.0);
+                }
+                else
+                {
+                    self.page(1.0);
+                }
+            }
+            return effect(self.scroll_grab.is_some(), true, None, None);
+        }
+
+        if y >= view.view_h
+        {
+            return effect(false, false, None, None);
+        }
+
+        if let Some(hit) = self.hit_at(x, y, &view)
+        {
+            self.anchor = Some(hit.insertion);
+            self.caret = Some(hit.insertion);
+            self.selecting = true;
+            self.press_link = hit.glyph.and_then(|caret| self.link_of(caret)).map(str::to_string);
+            self.press_image = self.image_of(x, y, &view);
+            return effect(true, true, None, None);
+        }
+
+        self.anchor = None;
+        self.caret = None;
+        effect(false, true, None, None)
+    }
+
+    pub fn pointer_move(&mut self, x_px: f32, y_px: f32) -> bool
+    {
+        let view = self.view();
+        let x = px_to_dip(x_px, self.dpi);
+        let y = px_to_dip(y_px, self.dpi);
+        if let Some(grab) = self.scroll_grab
+        {
+            self.drag_thumb(y, grab, &view);
+            return true;
+        }
+        if self.selecting
+        {
+            let distance = (x - self.press_x).hypot(y - self.press_y);
+            if distance > 3.0
+            {
+                self.press_moved = true;
+            }
+            if let Some(hit) = self.hit_at(x, y, &view)
+            {
+                self.caret = Some(hit.insertion);
+            }
+            return true;
+        }
+        let was = self.hover_link;
+        self.hover_link = self
+            .hit_at(x, y, &view)
+            .and_then(|hit| hit.glyph)
+            .and_then(|caret| self.link_of(caret))
+            .is_some();
+        was != self.hover_link
+    }
+
+    pub fn pointer_up(&mut self) -> PointerEffect
+    {
+        let link = if self.selecting && !self.press_moved
+        {
+            self.press_link.clone()
+        }
+        else
+        {
+            None
+        };
+        let image = if self.selecting && !self.press_moved && link.is_none()
+        {
+            self.press_image.clone()
+        }
+        else
+        {
+            None
+        };
+        self.selecting = false;
+        self.scroll_grab = None;
+        effect(false, true, link, image)
+    }
+
+    pub fn hovering_link(&self) -> bool
+    {
+        self.hover_link
+    }
+
+    pub fn find_is_open(&self) -> bool
+    {
+        self.find_open
+    }
+
+    pub fn find_toggle(&mut self)
+    {
+        if self.find_open
+        {
+            let _ = self.find_next();
+            return;
+        }
+        self.find_open = true;
+        self.find_miss = false;
+        if !self.find_query.is_empty()
+        {
+            let _ = self.find_next();
+        }
+    }
+
+    pub fn find_close(&mut self)
+    {
+        self.find_open = false;
+        self.find_miss = false;
+    }
+
+    pub fn find_push(&mut self, ch: char)
+    {
+        if self.find_query.chars().count() >= 200
+        {
+            return;
+        }
+        self.find_query.push(ch);
+        self.find_miss = false;
+    }
+
+    pub fn find_backspace(&mut self)
+    {
+        self.find_query.pop();
+        self.find_miss = false;
+    }
+
+    pub fn find_paste(&mut self, text: &str)
+    {
+        let room = 200 - self.find_query.chars().count() as isize;
+        if room <= 0
+        {
+            return;
+        }
+        self.find_query.extend(text.chars().take(room as usize));
+        self.find_miss = false;
+    }
+
+    pub fn find_next(&mut self) -> bool
+    {
+        let query = self.find_query.trim().to_string();
+        if query.is_empty() || self.blocks.is_empty()
+        {
+            self.find_miss = !query.is_empty();
+            return false;
+        }
+        let (mut block, mut pos) = self.search_origin();
+        if let Some((found_block, start, end)) = self.search_from(block, pos, &query)
+        {
+            self.apply_found(found_block, start, end);
+            return true;
+        }
+        if block != 0 || pos != 0
+        {
+            block = 0;
+            pos = 0;
+            if let Some((found_block, start, end)) = self.search_from(block, pos, &query)
+            {
+                self.apply_found(found_block, start, end);
+                return true;
+            }
+        }
+        self.find_miss = true;
+        false
+    }
+
+    pub fn ime_point(&self) -> (i32, i32)
+    {
+        let view = self.view();
+        let x = dip_to_px(view.origin_x, self.dpi);
+        let y = dip_to_px(view.view_h + 10.0, self.dpi);
+        (x, y)
+    }
+
+    fn set_scale(&mut self, scale: f32) -> WinResult<()>
+    {
+        let scale = scale.clamp(0.85, 1.8);
+        if (scale - self.scale).abs() < 0.01
+        {
+            return Ok(());
+        }
+        let ratio = if self.total_h > 1.0
+        {
+            self.scroll_y / self.total_h
+        }
+        else
+        {
+            0.0
+        };
+        self.scale = scale;
+        self.fonts = None;
+        self.rebuild()?;
+        self.scroll_y = (ratio * self.total_h).clamp(0.0, self.max_scroll());
+        Ok(())
+    }
+
+    fn paint_inner(&mut self) -> WinResult<()>
+    {
+        let Some(rt) = self.rt.clone() else
+        {
+            return Ok(());
+        };
+        let Some(brushes) = self.brushes.as_ref() else
+        {
+            return Ok(());
+        };
+        let view = self.view();
+        unsafe
+        {
+            rt.BeginDraw();
+            let background = rgb(246, 243, 236);
+            rt.Clear(Some(&background as *const _));
+            let clip = rect(0.0, 0.0, view.width, view.view_h);
+            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if self.blocks.is_empty()
+            {
+                self.draw_hint(&rt, &view)?;
+            }
+            else
+            {
+                self.draw_blocks(&rt, brushes, &view)?;
+            }
+            rt.PopAxisAlignedClip();
+            self.draw_scrollbar(&rt, brushes, &view);
+            if self.find_open
+            {
+                self.draw_find(&rt, brushes, &view)?;
+            }
+            if let Err(error) = rt.EndDraw(None, None)
+            {
+                // 设备丢失时丢掉显存资源，下一帧重新加载。
+                if error.code().0 == D2DERR_RECREATE_TARGET.0
+                {
+                    self.rt = None;
+                    self.brushes = None;
+                    for job in self.jobs.iter_mut().flatten()
+                    {
+                        job.bitmap = None;
+                    }
+                    self.cached.clear();
+                }
+                else
+                {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_hint(&self, rt: &ID2D1HwndRenderTarget, view: &View) -> WinResult<()>
+    {
+        let Some(fonts) = self.fonts.as_ref() else
+        {
+            return Ok(());
+        };
+        let Some(brushes) = self.brushes.as_ref() else
+        {
+            return Ok(());
+        };
+        let text = "把 Markdown 文件拖到这里\n\nCtrl+O    打开\nCtrl+F    查找\nCtrl+滚轮  调整字号\n空格      向下翻页";
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe
+        {
+            self.dwrite.CreateTextLayout(
+                &utf16,
+                &fonts.hint,
+                view.col,
+                view.view_h,
+            )?
+        };
+        let brush = as_brush(&brushes.muted)?;
+        unsafe
+        {
+            rt.DrawTextLayout(
+                point(view.origin_x, view.view_h * 0.28),
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+        Ok(())
+    }
+
+    fn draw_blocks(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brushes: &Brushes,
+        view: &View,
+    ) -> WinResult<()>
+    {
+        let text_brush = as_brush(&brushes.text)?;
+        let code_bg = as_brush(&brushes.code_bg)?;
+        let quote = as_brush(&brushes.quote)?;
+        let select = as_brush(&brushes.select)?;
+        let rule = as_brush(&brushes.rule)?;
+        let muted = as_brush(&brushes.muted)?;
+
+        let first = self.laid.partition_point(|l| l.y + l.height < self.scroll_y);
+        for (index, laid) in self.laid.iter().enumerate().skip(first)
+        {
+            let top = laid.y - self.scroll_y;
+            if top > view.view_h
+            {
+                break;
+            }
+            let block = &self.blocks[index];
+            let x = view.origin_x + laid.indent;
+            if matches!(block.kind, Kind::Code)
+            {
+                let box_rect = rect(
+                    x - 8.0,
+                    top + laid.text_y - 8.0,
+                    view.origin_x + view.col,
+                    top + laid.text_y + laid.text_h + 8.0,
+                );
+                unsafe { rt.FillRectangle(&box_rect, &code_bg) };
+                if !block.lang.is_empty()
+                {
+                    self.draw_label(rt, &muted, &block.lang, view.origin_x + view.col - 8.0, top + 2.0)?;
+                }
+            }
+            if block.quoted
+            {
+                let bar = rect(x - 14.0, top + 4.0, x - 11.0, top + laid.height - 6.0);
+                unsafe { rt.FillRectangle(&bar, &quote) };
+            }
+            if let Some(bitmap) = self.jobs[index].as_ref().and_then(|job| job.bitmap.as_ref())
+            {
+                let dest = rect(x, top + laid.image_y, x + laid.image_w, top + laid.image_y + laid.image_h);
+                unsafe
+                {
+                    rt.DrawBitmap(
+                        bitmap,
+                        Some(&dest as *const _),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            }
+            if matches!(block.kind, Kind::Rule)
+            {
+                let y = top + laid.height * 0.5;
+                unsafe
+                {
+                    rt.DrawLine(
+                        point(view.origin_x, y),
+                        point(view.origin_x + view.col, y),
+                        &rule,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+            if let Some(layout) = laid.layout.as_ref()
+            {
+                self.draw_inline_code(rt, &code_bg, layout, block, x, top + laid.text_y)?;
+                self.draw_selection(rt, &select, layout, index, x, top + laid.text_y)?;
+                unsafe
+                {
+                    rt.DrawTextLayout(
+                        point(x, top + laid.text_y),
+                        layout,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_label(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1Brush,
+        label: &str,
+        right: f32,
+        top: f32,
+    ) -> WinResult<()>
+    {
+        let Some(fonts) = self.fonts.as_ref() else
+        {
+            return Ok(());
+        };
+        let utf16: Vec<u16> = label.encode_utf16().collect();
+        let layout = unsafe
+        {
+            self.dwrite.CreateTextLayout(&utf16, &fonts.caption, 160.0, 24.0)?
+        };
+        let width = unsafe
+        {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            metrics.width
+        };
+        unsafe
+        {
+            rt.DrawTextLayout(
+                point(right - width, top),
+                &layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+
+    fn draw_inline_code(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1Brush,
+        layout: &IDWriteTextLayout,
+        block: &Block,
+        x: f32,
+        y: f32,
+    ) -> WinResult<()>
+    {
+        if matches!(block.kind, Kind::Code)
+        {
+            return Ok(());
+        }
+        for run in block.runs.iter().filter(|run| run.code && run.length > 0)
+        {
+            for hit in hit_range(layout, run.start, run.length, x, y)?
+            {
+                let box_rect = rect(hit.left - 1.0, hit.top, hit.left + hit.width + 1.0, hit.top + hit.height);
+                unsafe { rt.FillRectangle(&box_rect, brush) };
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_selection(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1Brush,
+        layout: &IDWriteTextLayout,
+        index: usize,
+        x: f32,
+        y: f32,
+    ) -> WinResult<()>
+    {
+        let Some((start, end)) = self.ordered_carets() else
+        {
+            return Ok(());
+        };
+        let Some((from, to)) = self.span_in(index, start, end) else
+        {
+            return Ok(());
+        };
+        for hit in hit_range(layout, from, to - from, x, y)?
+        {
+            let box_rect = rect(hit.left, hit.top, hit.left + hit.width, hit.top + hit.height);
+            unsafe { rt.FillRectangle(&box_rect, brush) };
+        }
+        Ok(())
+    }
+
+    fn draw_scrollbar(&self, rt: &ID2D1HwndRenderTarget, brushes: &Brushes, view: &View)
+    {
+        let Some((thumb_y, thumb_h)) = self.thumb(view) else
+        {
+            return;
+        };
+        let Ok(brush) = as_brush(&brushes.thumb) else
+        {
+            return;
+        };
+        let x = view.width - GUTTER + 4.0;
+        let bar = rect(x, thumb_y, x + 5.0, thumb_y + thumb_h);
+        unsafe { rt.FillRectangle(&bar, &brush) };
+    }
+
+    fn draw_find(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brushes: &Brushes,
+        view: &View,
+    ) -> WinResult<()>
+    {
+        let Some(fonts) = self.fonts.as_ref() else
+        {
+            return Ok(());
+        };
+        let bg = as_brush(&brushes.find_bg)?;
+        let text = as_brush(&brushes.text)?;
+        let muted = as_brush(&brushes.muted)?;
+        let rule = as_brush(&brushes.rule)?;
+        let bar = rect(0.0, view.view_h, view.width, view.view_h + FIND_H);
+        unsafe
+        {
+            rt.FillRectangle(&bar, &bg);
+            rt.DrawLine(
+                point(0.0, view.view_h),
+                point(view.width, view.view_h),
+                &rule,
+                1.0,
+                None,
+            );
+        }
+        let status = if self.find_miss { "    没有匹配" } else { "" };
+        let line = format!("查找   {}{}", self.find_query, status);
+        let utf16: Vec<u16> = line.encode_utf16().collect();
+        let layout = unsafe
+        {
+            self.dwrite
+                .CreateTextLayout(&utf16, &fonts.body, view.width - 220.0, FIND_H)?
+        };
+        unsafe
+        {
+            rt.DrawTextLayout(point(MARGIN, view.view_h + 8.0), &layout, &text, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        let hint = "Enter 下一个    Esc 关闭";
+        let hint16: Vec<u16> = hint.encode_utf16().collect();
+        let hint_layout = unsafe
+        {
+            self.dwrite
+                .CreateTextLayout(&hint16, &fonts.caption, 210.0, FIND_H)?
+        };
+        unsafe
+        {
+            rt.DrawTextLayout(
+                point(view.width - 220.0, view.view_h + 12.0),
+                &hint_layout,
+                &muted,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_target(&mut self, hwnd: windows::Win32::Foundation::HWND) -> WinResult<()>
+    {
+        if self.rt.is_none()
+        {
+            let props = D2D1_RENDER_TARGET_PROPERTIES
+            {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT
+                {
+                    format: DXGI_FORMAT_UNKNOWN,
+                    alphaMode: D2D1_ALPHA_MODE_UNKNOWN,
+                },
+                dpiX: 0.0,
+                dpiY: 0.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES
+            {
+                hwnd,
+                pixelSize: D2D_SIZE_U
+                {
+                    width: self.px_w,
+                    height: self.px_h,
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let rt = unsafe { self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)? };
+            unsafe
+            {
+                rt.SetDpi(self.dpi, self.dpi);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            }
+            self.brushes = Some(make_brushes(&rt)?);
+            self.rt = Some(rt);
+            self.fonts = None;
+        }
+        else if let Some(rt) = self.rt.as_ref()
+        {
+            unsafe
+            {
+                rt.Resize(&D2D_SIZE_U
+                {
+                    width: self.px_w,
+                    height: self.px_h,
+                })?;
+                rt.SetDpi(self.dpi, self.dpi);
+            }
+        }
+        if self.fonts.is_none()
+        {
+            self.fonts = Some(self.make_fonts()?);
+        }
+        Ok(())
+    }
+
+    fn make_fonts(&self) -> WinResult<Fonts>
+    {
+        let scale = self.scale;
+        let heading = vec![
+            text_format(&self.dwrite, "Microsoft YaHei UI", 28.0 * scale, true)?,
+            text_format(&self.dwrite, "Microsoft YaHei UI", 22.0 * scale, true)?,
+            text_format(&self.dwrite, "Microsoft YaHei UI", 18.5 * scale, true)?,
+            text_format(&self.dwrite, "Microsoft YaHei UI", 17.0 * scale, true)?,
+            text_format(&self.dwrite, "Microsoft YaHei UI", 16.0 * scale, true)?,
+            text_format(&self.dwrite, "Microsoft YaHei UI", 15.5 * scale, true)?,
+        ];
+        let hint = text_format(&self.dwrite, "Microsoft YaHei UI", 16.0 * scale, false)?;
+        unsafe
+        {
+            hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        }
+        Ok(Fonts
+        {
+            body: text_format(&self.dwrite, "Microsoft YaHei UI", 17.0 * scale, false)?,
+            heading,
+            code: text_format(&self.dwrite, "Cascadia Mono", 15.0 * scale, false)?,
+            caption: text_format(&self.dwrite, "Microsoft YaHei UI", 12.5 * scale, false)?,
+            hint,
+        })
+    }
+
+    fn rebuild(&mut self) -> WinResult<()>
+    {
+        let Some(fonts) = self.fonts.as_ref() else
+        {
+            return Ok(());
+        };
+        let view = self.view();
+        let link = self.brushes.as_ref().map(|brushes| brushes.link.clone());
+        let mut y = DOC_TOP;
+        let mut laid = Vec::with_capacity(self.blocks.len());
+        for (index, block) in self.blocks.iter().enumerate()
+        {
+            let (pad_top, pad_bottom) = spacing(block.kind);
+            let indent = block.indent as f32 * 22.0 + if block.quoted { 16.0 } else { 0.0 };
+            let inner = if matches!(block.kind, Kind::Code) { 10.0 } else { 0.0 };
+            let width = (view.col - indent - inner * 2.0).max(40.0);
+            let format = format_for(fonts, block);
+            let layout = layout_block(&self.dwrite, block, format, width, self.scale, link.as_ref())?;
+            let text_h = match layout.as_ref()
+            {
+                Some(layout) => unsafe
+                {
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut metrics)?;
+                    metrics.height
+                },
+                None => 0.0,
+            };
+            let (image_w, image_h) = self.image_dip(index, view.col - indent);
+            let caption_gap = if image_h > 0.0 && text_h > 0.0 { 6.0 } else { 0.0 };
+            let text_y = pad_top + inner + image_h + caption_gap;
+            let height = text_y + text_h + inner + pad_bottom;
+            laid.push(Laid
+            {
+                y,
+                height,
+                text_y,
+                text_h,
+                image_y: pad_top,
+                image_w,
+                image_h,
+                indent,
+                layout,
+            });
+            y += height;
+        }
+        self.total_h = y + DOC_BOTTOM;
+        self.laid = laid;
+        self.laid_col = view.col;
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        Ok(())
+    }
+
+    /// 图片高度变化后重算纵向位置，文字排版保持不动。
+    fn reflow(&mut self)
+    {
+        if self.laid.len() != self.blocks.len()
+        {
+            return;
+        }
+        let view = self.view();
+        let mut y = DOC_TOP;
+        for index in 0..self.laid.len()
+        {
+            let block = &self.blocks[index];
+            let (pad_top, pad_bottom) = spacing(block.kind);
+            let indent = self.laid[index].indent;
+            let inner = if matches!(block.kind, Kind::Code) { 10.0 } else { 0.0 };
+            let text_h = self.laid[index].text_h;
+            let (image_w, image_h) = self.image_dip(index, view.col - indent);
+            let caption_gap = if image_h > 0.0 && text_h > 0.0 { 6.0 } else { 0.0 };
+            let text_y = pad_top + inner + image_h + caption_gap;
+            let height = text_y + text_h + inner + pad_bottom;
+            let laid = &mut self.laid[index];
+            laid.y = y;
+            laid.height = height;
+            laid.text_y = text_y;
+            laid.image_y = pad_top;
+            laid.image_w = image_w;
+            laid.image_h = image_h;
+            y += height;
+        }
+        self.total_h = y + DOC_BOTTOM;
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+    }
+
+    fn image_dip(&self, index: usize, max_width: f32) -> (f32, f32)
+    {
+        let Some((width, height)) = self.image_px(index) else
+        {
+            return (0.0, 0.0);
+        };
+        let natural_w = width as f32 * 96.0 / self.dpi;
+        let natural_h = height as f32 * 96.0 / self.dpi;
+        if natural_w <= 1.0
+        {
+            return (0.0, 0.0);
+        }
+        let draw_w = natural_w.min(max_width.max(1.0));
+        (draw_w, natural_h * draw_w / natural_w)
+    }
+
+    fn image_px(&self, index: usize) -> Option<(u32, u32)>
+    {
+        self.jobs.get(index)?.as_ref()?.original
+    }
+
+    fn upload(&self, image: &CpuImage) -> Option<ID2D1Bitmap>
+    {
+        let rt = self.rt.as_ref()?;
+        unsafe
+        {
+            rt.CreateBitmap(
+                D2D_SIZE_U
+                {
+                    width: image.width,
+                    height: image.height,
+                },
+                Some(image.pixels.as_ptr() as *const _),
+                image.stride,
+                &D2D1_BITMAP_PROPERTIES
+                {
+                    pixelFormat: D2D1_PIXEL_FORMAT
+                    {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                },
+            )
+            .ok()
+        }
+    }
+
+    fn view(&self) -> View
+    {
+        let width = px_to_dip(self.px_w as f32, self.dpi).max(1.0);
+        let height = px_to_dip(self.px_h as f32, self.dpi).max(1.0);
+        let find_h = if self.find_open { FIND_H } else { 0.0 };
+        let inner = (width - GUTTER).max(1.0);
+        let available = (inner - MARGIN * 2.0).max(80.0);
+        let col = available.min(COLUMN_MAX);
+        let origin_x = MARGIN + (available - col) * 0.5;
+        View
+        {
+            width,
+            view_h: (height - find_h).max(1.0),
+            col,
+            origin_x,
+        }
+    }
+
+    fn max_scroll(&self) -> f32
+    {
+        (self.total_h - self.view().view_h).max(0.0)
+    }
+
+    fn thumb(&self, view: &View) -> Option<(f32, f32)>
+    {
+        if self.total_h <= view.view_h + 1.0
+        {
+            return None;
+        }
+        let track = view.view_h;
+        let thumb_h = (track * track / self.total_h).clamp(28.0, track);
+        let travel = (track - thumb_h).max(1.0);
+        let thumb_y = self.scroll_y / self.max_scroll().max(1.0) * travel;
+        Some((thumb_y, thumb_h))
+    }
+
+    fn on_thumb_column(&self, x: f32, view: &View) -> bool
+    {
+        self.thumb(view).is_some() && x >= view.width - GUTTER
+    }
+
+    fn drag_thumb(&mut self, y: f32, grab: f32, view: &View)
+    {
+        let Some((thumb_y, thumb_h)) = self.thumb(view) else
+        {
+            return;
+        };
+        let _ = thumb_y;
+        let track = view.view_h;
+        let travel = (track - thumb_h).max(1.0);
+        let new_thumb = (y - grab).clamp(0.0, travel);
+        self.scroll_y = new_thumb / travel * self.max_scroll();
+    }
+
+    fn hit_at(&self, x: f32, y: f32, view: &View) -> Option<Hit>
+    {
+        let doc_y = y + self.scroll_y;
+        let index = self.laid.partition_point(|l| l.y + l.height <= doc_y)
+            .min(self.laid.len().checked_sub(1)?);
+        let laid = &self.laid[index];
+        let Some(layout) = laid.layout.as_ref() else
+        {
+            return Some(Hit { insertion: Caret { block: index, pos: 0 }, glyph: None });
+        };
+        let local_x = x - (view.origin_x + laid.indent);
+        let local_y = doc_y - laid.y - laid.text_y;
+        let mut trailing = BOOL(0);
+        let mut inside = BOOL(0);
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        unsafe
+        {
+            layout.HitTestPoint(local_x, local_y, &mut trailing, &mut inside, &mut metrics).ok()?;
+        }
+        let glyph = Caret { block: index, pos: metrics.textPosition };
+        let offset = if trailing.as_bool() { metrics.length } else { 0 };
+        Some(Hit
+        {
+            insertion: Caret { block: index, pos: glyph.pos + offset },
+            glyph: (inside.as_bool() && y >= 0.0 && y < view.view_h).then_some(glyph),
+        })
+    }
+
+    fn link_of(&self, caret: Caret) -> Option<&str>
+    {
+        let block = self.blocks.get(caret.block)?;
+        let pos = caret.pos;
+        block.runs.iter().find_map(|run| {
+            let end = run.start + run.length;
+            let hit = pos >= run.start && pos < end;
+            if hit && run.link.is_some()
+            {
+                run.link.as_deref()
+            }
+            else
+            {
+                None
+            }
+        })
+    }
+
+    fn image_of(&self, x: f32, y: f32, view: &View) -> Option<PathBuf>
+    {
+        let doc_y = y + self.scroll_y;
+        let index = self.laid.partition_point(|l| l.y + l.height <= doc_y);
+        let laid = self.laid.get(index)?;
+        let local = doc_y - laid.y;
+        if laid.image_h <= 0.0 || local < laid.image_y || local > laid.image_y + laid.image_h
+        {
+            return None;
+        }
+        let left = view.origin_x + laid.indent;
+        if x < left || x > left + laid.image_w
+        {
+            return None;
+        }
+        let job = self.jobs.get(index)?.as_ref()?;
+        job.bitmap.as_ref().map(|_| job.path.clone())
+    }
+
+    fn ordered_carets(&self) -> Option<(Caret, Caret)>
+    {
+        let anchor = self.anchor?;
+        let caret = self.caret?;
+        if (caret.block, caret.pos) < (anchor.block, anchor.pos)
+        {
+            Some((caret, anchor))
+        }
+        else
+        {
+            Some((anchor, caret))
+        }
+    }
+
+    fn span_in(&self, index: usize, start: Caret, end: Caret) -> Option<(u32, u32)>
+    {
+        if index < start.block || index > end.block
+        {
+            return None;
+        }
+        let len = self.blocks.get(index)?.utf16.len() as u32;
+        let from = if index == start.block { start.pos } else { 0 };
+        let to = if index == end.block { end.pos } else { len };
+        if from >= to
+        {
+            None
+        }
+        else
+        {
+            Some((from.min(len), to.min(len)))
+        }
+    }
+
+    fn search_origin(&self) -> (usize, u32)
+    {
+        if let Some((_, end)) = self.ordered_carets()
+        {
+            return (end.block, end.pos);
+        }
+        let index = self.laid.partition_point(|l| l.y + l.height <= self.scroll_y);
+        (index, 0)
+    }
+
+    fn search_from(&self, block: usize, pos: u32, query: &str) -> Option<(usize, u32, u32)>
+    {
+        let needle = query.to_lowercase();
+        for (index, candidate) in self.blocks.iter().enumerate().skip(block)
+        {
+            let from = if index == block { pos } else { 0 };
+            if let Some((start, end)) = find_in_block(candidate, from, &needle)
+            {
+                return Some((index, start, end));
+            }
+        }
+        None
+    }
+
+    fn apply_found(&mut self, block: usize, start: u32, end: u32)
+    {
+        self.anchor = Some(Caret { block, pos: start });
+        self.caret = Some(Caret { block, pos: end });
+        if let Some(laid) = self.laid.get(block)
+        {
+            self.scroll_y = (laid.y - 16.0).clamp(0.0, self.max_scroll());
+        }
+        self.find_miss = false;
+    }
+
+    fn report(&mut self, hwnd: windows::Win32::Foundation::HWND, error: &windows::core::Error)
+    {
+        if self.paint_error_shown
+        {
+            return;
+        }
+        self.paint_error_shown = true;
+        crate::alert(hwnd, &format!("绘制失败：{error}"));
+    }
+}
+
+fn effect(capture: bool, redraw: bool, link: Option<String>, image: Option<PathBuf>) -> PointerEffect
+{
+    PointerEffect
+    {
+        capture,
+        redraw,
+        link,
+        image,
+    }
+}
+
+fn classify_image(base: Option<&Path>, block: &Block) -> Option<ImageJob>
+{
+    if block.kind != Kind::Image { return None; }
+    let path = crate::local_path(base, block.image_dest.as_deref()?.trim())?;
+    if !crate::is_image(&path) { return None; }
+    Some(ImageJob { path, original: None, bitmap: None, bytes: 0 })
+}
+
+fn spacing(kind: Kind) -> (f32, f32)
+{
+    match kind
+    {
+        Kind::Heading(1) => (20.0, 8.0),
+        Kind::Heading(_) => (16.0, 6.0),
+        Kind::Code => (8.0, 12.0),
+        Kind::Rule => (12.0, 12.0),
+        Kind::Image => (8.0, 12.0),
+        Kind::List => (1.0, 3.0),
+        Kind::Paragraph => (1.0, 10.0),
+    }
+}
+
+fn format_for<'a>(fonts: &'a Fonts, block: &Block) -> &'a IDWriteTextFormat
+{
+    match block.kind
+    {
+        Kind::Heading(level) =>
+        {
+            let index = level.saturating_sub(1) as usize;
+            fonts.heading.get(index).unwrap_or(&fonts.body)
+        }
+        Kind::Code => &fonts.code,
+        Kind::Image => &fonts.caption,
+        _ => &fonts.body,
+    }
+}
+
+fn layout_block(
+    factory: &IDWriteFactory,
+    block: &Block,
+    format: &IDWriteTextFormat,
+    width: f32,
+    scale: f32,
+    link_brush: Option<&ID2D1SolidColorBrush>,
+) -> WinResult<Option<IDWriteTextLayout>>
+{
+    if block.utf16.is_empty()
+    {
+        return Ok(None);
+    }
+    let layout = unsafe
+    {
+        factory.CreateTextLayout(&block.utf16, format, width, 100_000.0)?
+    };
+    if matches!(block.kind, Kind::Code)
+    {
+        unsafe
+        {
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+        }
+    }
+    unsafe
+    {
+        apply_runs(&layout, block, scale, link_brush)?;
+    }
+    Ok(Some(layout))
+}
+
+unsafe fn apply_runs(
+    layout: &IDWriteTextLayout,
+    block: &Block,
+    scale: f32,
+    link_brush: Option<&ID2D1SolidColorBrush>,
+) -> WinResult<()>
+{
+    for run in &block.runs
+    {
+        if run.length == 0
+        {
+            continue;
+        }
+        let range = DWRITE_TEXT_RANGE
+        {
+            startPosition: run.start,
+            length: run.length,
+        };
+        if run.bold
+        {
+            layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+        }
+        if run.italic
+        {
+            layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?;
+        }
+        if run.strike
+        {
+            layout.SetStrikethrough(true, range)?;
+        }
+        if run.code && !matches!(block.kind, Kind::Code)
+        {
+            layout.SetFontFamilyName(w!("Cascadia Mono"), range)?;
+            layout.SetFontSize(15.0 * scale, range)?;
+        }
+        if run.link.is_some()
+        {
+            layout.SetUnderline(true, range)?;
+            if let Some(brush) = link_brush
+            {
+                if let Ok(effect) = brush.cast::<IUnknown>()
+                {
+                    layout.SetDrawingEffect(&effect, range)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hit_range(
+    layout: &IDWriteTextLayout,
+    start: u32,
+    length: u32,
+    x: f32,
+    y: f32,
+) -> WinResult<Vec<HitBox>>
+{
+    if length == 0
+    {
+        return Ok(Vec::new());
+    }
+    let mut count = 0u32;
+    unsafe
+    {
+        let _ = layout.HitTestTextRange(start, length, x, y, None, &mut count);
+        if count == 0
+        {
+            return Ok(Vec::new());
+        }
+        let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
+        layout.HitTestTextRange(start, length, x, y, Some(&mut hits), &mut count)?;
+        hits.truncate(count as usize);
+        Ok(hits
+            .into_iter()
+            .map(|hit| HitBox
+            {
+                left: hit.left,
+                top: hit.top,
+                width: hit.width,
+                height: hit.height,
+            })
+            .collect())
+    }
+}
+
+struct HitBox
+{
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+fn find_in_block(block: &Block, from_utf16: u32, needle_lower: &str) -> Option<(u32, u32)>
+{
+    if needle_lower.is_empty()
+    {
+        return None;
+    }
+    // 大小写转换可能改变 UTF-8 字节数，甚至把一个字符展开为多个字符。
+    let mut units = 0;
+    let mut chars = block.text.chars();
+    while units < from_utf16
+    {
+        units += chars.next()?.len_utf16() as u32;
+    }
+    let rest = chars.as_str();
+    let lower = rest.to_lowercase();
+    let start = lower.find(needle_lower)?;
+    let end = start + needle_lower.len();
+    let mut byte = 0;
+    let mut first = None;
+    for ch in rest.chars()
+    {
+        byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if byte > start && first.is_none() { first = Some(units); }
+        units += ch.len_utf16() as u32;
+        if byte >= end { return Some((first?, units)); }
+    }
+    None
+}
+
+fn word_bounds(text: &[u16], pos: u32) -> (u32, u32)
+{
+    let len = text.len() as u32;
+    let mut start = pos.min(len);
+    let mut end = start;
+    while start > 0 && !is_word_break(text[start as usize - 1])
+    {
+        start -= 1;
+    }
+    while end < len && !is_word_break(text[end as usize])
+    {
+        end += 1;
+    }
+    if start == end && end < len
+    {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn is_word_break(unit: u16) -> bool
+{
+    let Some(ch) = char::from_u32(unit as u32) else
+    {
+        return true;
+    };
+    ch.is_whitespace() || "，。、；：！？（）【】《》,.;:!?()[]{}\"'".contains(ch)
+}
+
+fn text_format(
+    factory: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    bold: bool,
+) -> WinResult<IDWriteTextFormat>
+{
+    let name = crate::util::wide_null(family);
+    unsafe
+    {
+        let format = factory.CreateTextFormat(
+            PCWSTR(name.as_ptr()),
+            None,
+            if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("zh-CN"),
+        )?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        Ok(format)
+    }
+}
+
+fn make_brushes(rt: &ID2D1HwndRenderTarget) -> WinResult<Brushes>
+{
+    unsafe
+    {
+        Ok(Brushes
+        {
+            text: solid(rt, 36, 34, 31)?,
+            muted: solid(rt, 122, 116, 106)?,
+            code_bg: solid(rt, 235, 230, 220)?,
+            quote: solid(rt, 176, 154, 122)?,
+            link: solid(rt, 20, 84, 148)?,
+            select: solid(rt, 190, 214, 236)?,
+            rule: solid(rt, 210, 204, 194)?,
+            thumb: solid(rt, 176, 168, 154)?,
+            find_bg: solid(rt, 236, 231, 222)?,
+        })
+    }
+}
+
+unsafe fn solid(rt: &ID2D1HwndRenderTarget, red: u8, green: u8, blue: u8) -> WinResult<ID2D1SolidColorBrush>
+{
+    rt.CreateSolidColorBrush(&rgb(red, green, blue), None)
+}
+
+fn as_brush(brush: &ID2D1SolidColorBrush) -> WinResult<ID2D1Brush>
+{
+    brush.cast()
+}
+
+fn rgb(red: u8, green: u8, blue: u8) -> D2D1_COLOR_F
+{
+    D2D1_COLOR_F
+    {
+        r: red as f32 / 255.0,
+        g: green as f32 / 255.0,
+        b: blue as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F
+{
+    D2D_RECT_F { left, top, right, bottom }
+}
+
+fn point(x: f32, y: f32) -> Vector2
+{
+    Vector2 { X: x, Y: y }
+}
+
+fn co_initialize() -> WinResult<()>
+{
+    unsafe
+    {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::document::parse;
+
+    #[test]
+    fn search_maps_lowercase_expansion_to_original_utf16()
+    {
+        let blocks = parse("İ中😀X İ中");
+        assert_eq!(find_in_block(&blocks[0], 0, "中"), Some((1, 2)));
+        assert_eq!(find_in_block(&blocks[0], 2, "中"), Some((7, 8)));
+        assert_eq!(find_in_block(&blocks[0], 0, "😀x"), Some((2, 5)));
+        assert_eq!(find_in_block(&blocks[0], 0, "i\u{307}"), Some((0, 1)));
+    }
+
+    #[test]
+    fn selection_uses_trailing_edge_but_links_require_a_glyph() -> WinResult<()>
+    {
+        let mut p = Painter::new()?;
+        p.px_w = 800;
+        p.px_h = 600;
+        p.fonts = Some(p.make_fonts()?);
+        p.set_document(parse("[Hello](a.md)"), None);
+        let x = p.view().origin_x;
+        let y = p.laid[0].y + p.laid[0].text_y + 10.0;
+        p.pointer_down(x + 1.0, y);
+        assert_eq!(p.pointer_up().link.as_deref(), Some("a.md"));
+        p.pointer_down(x + 400.0, y);
+        assert!(p.pointer_up().link.is_none());
+        p.pointer_down(x, y);
+        p.pointer_move(x + 400.0, y);
+        assert!(p.pointer_up().link.is_none());
+        assert_eq!(p.copy_text().as_deref(), Some("Hello"));
+        assert!(p.link_of(Caret { block: 0, pos: 5 }).is_none());
+        Ok(())
+    }
+}

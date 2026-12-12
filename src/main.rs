@@ -1,0 +1,904 @@
+//! Windows 桌面 Markdown 阅读器。
+//!
+//! 窗口和字形都走系统接口，不嵌浏览器，冷启动只剩进程本身和第一帧文字。
+
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod document;
+mod image_decode;
+mod paint;
+mod util;
+
+use std::path::{Path, PathBuf};
+
+use windows::{
+    core::{w, PCWSTR, PWSTR},
+    Win32::Foundation::*,
+    Win32::Graphics::Gdi::*,
+    Win32::System::Com::CoTaskMemFree,
+    Win32::System::Ole::CF_UNICODETEXT,
+    Win32::System::DataExchange::*,
+    Win32::System::LibraryLoader::GetModuleHandleW,
+    Win32::System::Memory::*,
+    Win32::System::SystemServices::MK_CONTROL,
+    Win32::UI::Shell::Common::COMDLG_FILTERSPEC,
+    Win32::UI::HiDpi::*,
+    Win32::UI::Input::Ime::*,
+    Win32::UI::Input::KeyboardAndMouse::*,
+    Win32::UI::Shell::*,
+    Win32::UI::WindowsAndMessaging::*,
+};
+
+use crate::paint::Painter;
+use crate::util::{percent_decode, wide_null};
+
+/// 后台解码完成，通知界面线程上传位图。
+const WM_LOAD_IMAGE: u32 = WM_APP + 1;
+
+struct App
+{
+    hwnd: HWND,
+    painter: Painter,
+    path: Option<PathBuf>,
+    hand: HCURSOR,
+}
+
+fn main()
+{
+    std::panic::set_hook(Box::new(|info|
+    {
+        alert(HWND::default(), &format!("程序出错：{info}"));
+    }));
+
+    if let Err(error) = run()
+    {
+        alert(HWND::default(), &format!("无法启动：{error}"));
+    }
+}
+
+fn run() -> windows::core::Result<()>
+{
+    unsafe
+    {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(None)?;
+        let class_name = w!("YasworMdReader");
+        let cursor = LoadCursorW(None, IDC_ARROW)?;
+        let hand = LoadCursorW(None, IDC_HAND)?;
+        let klass = WNDCLASSW
+        {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hCursor: cursor,
+            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&klass);
+
+        let app = Box::new(App
+        {
+            hwnd: HWND::default(),
+            painter: Painter::new()?,
+            path: None,
+            hand,
+        });
+        // 所有权交给窗口。WM_NCCREATE 把指针存进 hwnd。
+        let ptr = Box::into_raw(app);
+        let hwnd = CreateWindowExW(
+            WS_EX_ACCEPTFILES,
+            class_name,
+            w!("yaswor md reader"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1080,
+            760,
+            None,
+            None,
+            Some(instance.into()),
+            Some(ptr as *const _),
+        )?;
+
+        if let Some(path) = std::env::args_os().nth(1)
+        {
+            if let Some(live) = app_mut(hwnd)
+            {
+                live.open_path(Path::new(&path));
+            }
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut message = MSG::default();
+        loop
+        {
+            let code = GetMessageW(&mut message, None, 0, 0);
+            if code.0 <= 0
+            {
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        Ok(())
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
+{
+    unsafe
+    {
+        match message
+        {
+            WM_NCCREATE =>
+            {
+                let create = &*(lparam.0 as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                if let Some(app) = app_mut(hwnd)
+                {
+                    app.hwnd = hwnd;
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_SIZE =>
+            {
+                if wparam.0 as u32 != SIZE_MINIMIZED
+                {
+                    if let Some(app) = app_mut(hwnd)
+                    {
+                        let mut bounds = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut bounds);
+                        let width = (bounds.right - bounds.left).max(1) as u32;
+                        let height = (bounds.bottom - bounds.top).max(1) as u32;
+                        app.painter.resize(hwnd, width, height);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT =>
+            {
+                let mut paint = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut paint);
+                if let Some(app) = app_mut(hwnd)
+                {
+                    app.painter.paint(hwnd);
+                }
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL =>
+            {
+                if let Some(app) = app_mut(hwnd)
+                {
+                    let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+                    let ctrl = (wparam.0 & 0xffff) as u32 & MK_CONTROL.0 != 0;
+                    if ctrl
+                    {
+                        app.painter.zoom(delta.signum());
+                    }
+                    else
+                    {
+                        app.painter.scroll_by(-delta * 72.0);
+                    }
+                    invalidate(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN =>
+            {
+                let _ = SetFocus(Some(hwnd));
+                if let Some(app) = app_mut(hwnd)
+                {
+                    let effect = app.painter.pointer_down(loword(lparam) as f32, hiword(lparam) as f32);
+                    if effect.capture
+                    {
+                        let _ = SetCapture(hwnd);
+                    }
+                    if effect.redraw
+                    {
+                        invalidate(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE =>
+            {
+                if let Some(app) = app_mut(hwnd)
+                {
+                    if app.painter.pointer_move(loword(lparam) as f32, hiword(lparam) as f32)
+                    {
+                        invalidate(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP =>
+            {
+                if let Some(app) = app_mut(hwnd)
+                {
+                    let effect = app.painter.pointer_up();
+                    let _ = ReleaseCapture();
+                    if effect.redraw
+                    {
+                        invalidate(hwnd);
+                    }
+                    if let Some(link) = effect.link
+                    {
+                        app.open_href(&link);
+                    }
+                    else if let Some(path) = effect.image
+                    {
+                        shell_open(hwnd, &path.to_string_lossy());
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK =>
+            {
+                if let Some(app) = app_mut(hwnd)
+                {
+                    app.painter.select_word_at(loword(lparam) as f32, hiword(lparam) as f32);
+                    invalidate(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR =>
+            {
+                let in_client = (lparam.0 & 0xffff) as u16 == HTCLIENT as u16;
+                if in_client
+                {
+                    if let Some(app) = app_mut(hwnd)
+                    {
+                        if app.painter.hovering_link()
+                        {
+                            SetCursor(Some(app.hand));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_KEYDOWN =>
+            {
+                on_key(hwnd, wparam);
+                LRESULT(0)
+            }
+            WM_CHAR =>
+            {
+                if control_down()
+                {
+                    return LRESULT(0);
+                }
+                if let Some(ch) = char::from_u32(wparam.0 as u32)
+                {
+                    if !ch.is_control()
+                    {
+                        if let Some(app) = app_mut(hwnd)
+                        {
+                            if app.painter.find_is_open()
+                            {
+                                app.painter.find_push(ch);
+                                invalidate(hwnd);
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION =>
+            {
+                place_ime(hwnd);
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_DROPFILES =>
+            {
+                let drop = HDROP(wparam.0 as _);
+                if let Some(path) = dropped_path(drop)
+                {
+                    if let Some(app) = app_mut(hwnd)
+                    {
+                        app.open_path(&path);
+                    }
+                }
+                DragFinish(drop);
+                LRESULT(0)
+            }
+            WM_LOAD_IMAGE =>
+            {
+                if let Some(app) = app_mut(hwnd)
+                {
+                    app.painter.finish_image();
+                    invalidate(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY =>
+            {
+                let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                if !raw.is_null()
+                {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(raw));
+                }
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+fn on_key(hwnd: HWND, wparam: WPARAM)
+{
+    let key = wparam.0 as u16;
+    let ctrl = control_down();
+    let Some(app) = app_mut(hwnd) else
+    {
+        return;
+    };
+
+    if app.painter.find_is_open()
+    {
+        match key
+        {
+            value if value == VK_ESCAPE.0 =>
+            {
+                app.painter.find_close();
+                invalidate(hwnd);
+                return;
+            }
+            value if value == VK_RETURN.0 =>
+            {
+                app.painter.find_next();
+                invalidate(hwnd);
+                return;
+            }
+            value if value == VK_BACK.0 =>
+            {
+                app.painter.find_backspace();
+                invalidate(hwnd);
+                return;
+            }
+            value if value == VK_SPACE.0 =>
+            {
+                return;
+            }
+            value if ctrl && value == b'V' as u16 =>
+            {
+                if let Some(text) = clipboard_text()
+                {
+                    app.painter.find_paste(&text);
+                    invalidate(hwnd);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    match key
+    {
+        value if ctrl && value == b'O' as u16 =>
+        {
+            // 对话框会泵消息，先放开 App 的借用。
+        }
+        value if ctrl && value == b'F' as u16 =>
+        {
+            app.painter.find_toggle();
+            invalidate(hwnd);
+            return;
+        }
+        value if ctrl && value == b'A' as u16 =>
+        {
+            app.painter.select_all();
+            invalidate(hwnd);
+            return;
+        }
+        value if ctrl && value == b'C' as u16 =>
+        {
+            if let Some(text) = app.painter.copy_text()
+            {
+                if copy_text(hwnd, &text).is_err()
+                {
+                    alert(hwnd, "无法复制，请稍后重试。");
+                }
+            }
+            return;
+        }
+        value if ctrl && value == b'R' as u16 =>
+        {
+            if let Some(path) = app.path.clone()
+            {
+                app.open_path(&path);
+            }
+            return;
+        }
+        value if ctrl && (value == VK_OEM_PLUS.0 || value == VK_ADD.0) =>
+        {
+            app.painter.zoom(1.0);
+            invalidate(hwnd);
+            return;
+        }
+        value if ctrl && (value == VK_OEM_MINUS.0 || value == VK_SUBTRACT.0) =>
+        {
+            app.painter.zoom(-1.0);
+            invalidate(hwnd);
+            return;
+        }
+        value if ctrl && value == b'0' as u16 =>
+        {
+            app.painter.zoom_reset();
+            invalidate(hwnd);
+            return;
+        }
+        value if value == VK_NEXT.0 || value == VK_SPACE.0 && !shift_down() =>
+        {
+            app.painter.page(1.0);
+            invalidate(hwnd);
+            return;
+        }
+        value if value == VK_PRIOR.0 || value == VK_SPACE.0 && shift_down() =>
+        {
+            app.painter.page(-1.0);
+            invalidate(hwnd);
+            return;
+        }
+        value if value == VK_DOWN.0 =>
+        {
+            app.painter.scroll_by(48.0);
+            invalidate(hwnd);
+            return;
+        }
+        value if value == VK_UP.0 =>
+        {
+            app.painter.scroll_by(-48.0);
+            invalidate(hwnd);
+            return;
+        }
+        value if value == VK_HOME.0 =>
+        {
+            app.painter.scroll_edge(false);
+            invalidate(hwnd);
+            return;
+        }
+        value if value == VK_END.0 =>
+        {
+            app.painter.scroll_edge(true);
+            invalidate(hwnd);
+            return;
+        }
+        _ => return,
+    }
+
+    // Ctrl+O。上面的匹配故意没有 return，借用已经结束。
+    if ctrl && key == b'O' as u16
+    {
+        if let Some(path) = pick_file(hwnd)
+        {
+            if let Some(app) = app_mut(hwnd)
+            {
+                app.open_path(&path);
+            }
+        }
+    }
+}
+
+impl App
+{
+    fn open_path(&mut self, path: &Path) -> bool
+    {
+        match read_text(path)
+        {
+            Ok(text) =>
+            {
+                let blocks = document::parse(&text);
+                let base = path.parent();
+                self.painter.set_document(blocks, base);
+                self.path = Some(path.to_path_buf());
+                self.set_title();
+                invalidate(self.hwnd);
+                true
+            }
+            Err(error) =>
+            {
+                alert(self.hwnd, &error);
+                false
+            }
+        }
+    }
+
+    fn open_href(&mut self, href: &str)
+    {
+        let href = href.trim();
+        if let Some(anchor) = href.strip_prefix('#')
+        {
+            self.painter.scroll_to_anchor(anchor);
+            invalidate(self.hwnd);
+            return;
+        }
+        if is_external(href)
+        {
+            shell_open(self.hwnd, href);
+            return;
+        }
+
+        let (path_part, anchor) = split_fragment(href);
+        let Some(path) = local_path(self.path.as_deref().and_then(Path::parent), path_part) else
+        {
+            alert(self.hwnd, "仅支持本地文档、图片、PDF 和网页或邮件链接。");
+            return;
+        };
+        let ext = extension(&path);
+        if matches!(ext.as_str(), "md" | "markdown" | "txt" | "mdx")
+        {
+            if self.open_path(&path)
+            {
+                if let Some(anchor) = anchor
+                {
+                    self.painter.scroll_to_anchor(anchor);
+                    invalidate(self.hwnd);
+                }
+            }
+        }
+        else if (is_image(&path) || ext == "pdf") && path.is_file()
+        {
+            shell_open(self.hwnd, &path.to_string_lossy());
+        }
+        else
+        {
+            alert(self.hwnd, "文件不存在或不支持打开此类型的文件。");
+        }
+    }
+
+    fn set_title(&self)
+    {
+        let title = self
+            .path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| format!("{} — yaswor", name.to_string_lossy()))
+            .unwrap_or_else(|| "yaswor md reader".to_string());
+        let wide = wide_null(&title);
+        unsafe
+        {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
+fn read_text(path: &Path) -> Result<String, String>
+{
+    let bytes = std::fs::read(path).map_err(|error| format!("打不开文件：{error}"))?;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        return String::from_utf8(bytes[3..].to_vec()).map_err(|_| "UTF-8 内容无法解码".to_string());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() % 2 == 0
+    {
+        let units = bytes[2..]
+            .as_chunks::<2>().0.iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        return Ok(String::from_utf16_lossy(&units));
+    }
+    match String::from_utf8(bytes)
+    {
+        Ok(text) => Ok(text),
+        Err(error) =>
+        {
+            let (decoded, _, _) = encoding_rs::GBK.decode(error.as_bytes());
+            Ok(decoded.into_owned())
+        }
+    }
+}
+
+fn is_external(href: &str) -> bool
+{
+    let lower = href.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+}
+
+fn split_fragment(href: &str) -> (&str, Option<&str>)
+{
+    match href.split_once('#')
+    {
+        Some((path, anchor)) => (path, Some(anchor)),
+        None => (href, None),
+    }
+}
+
+fn extension(path: &Path) -> String
+{
+    path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+fn is_image(path: &Path) -> bool
+{
+    matches!(extension(path).as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico")
+}
+
+// 先解码再检查，任何文件系统调用之前拒绝 UNC、设备路径、协议和备用数据流。
+fn local_path(base: Option<&Path>, href: &str) -> Option<PathBuf>
+{
+    let decoded = percent_decode(href);
+    let name = decoded.strip_prefix("file:///").or_else(|| decoded.strip_prefix("file://localhost/"))
+        .unwrap_or(&decoded);
+    if name.is_empty() || name.chars().any(char::is_control) || name.contains('"')
+    {
+        return None;
+    }
+    if name.replace('/', "\\").starts_with("\\\\") { return None; }
+    let raw = Path::new(name);
+    let path = base.unwrap_or(Path::new("")).join(raw);
+    let text = path.to_str()?;
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    let rest = if drive { &text[2..] } else { text };
+    if rest.contains(':') || rest.replace('/', "\\").starts_with("\\\\")
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn pick_file(hwnd: HWND) -> Option<PathBuf>
+{
+    unsafe
+    {
+        let dialog: IFileOpenDialog = windows::Win32::System::Com::CoCreateInstance(
+            &FileOpenDialog,
+            None,
+            windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
+        let filters = [
+            COMDLG_FILTERSPEC
+            {
+                pszName: w!("Markdown"),
+                pszSpec: w!("*.md;*.markdown;*.txt"),
+            },
+            COMDLG_FILTERSPEC
+            {
+                pszName: w!("所有文件"),
+                pszSpec: w!("*.*"),
+            },
+        ];
+        dialog.SetFileTypes(&filters).ok()?;
+        dialog.SetTitle(w!("打开 Markdown")).ok()?;
+        dialog.Show(Some(hwnd)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = string_from_pwstr(name);
+        CoTaskMemFree(Some(name.0 as *const _));
+        Some(PathBuf::from(path))
+    }
+}
+
+fn dropped_path(drop: HDROP) -> Option<PathBuf>
+{
+    unsafe
+    {
+        let length = DragQueryFileW(drop, 0, None);
+        if length == 0
+        {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        DragQueryFileW(drop, 0, Some(&mut buffer));
+        let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..end])))
+    }
+}
+
+fn shell_open(hwnd: HWND, target: &str)
+{
+    let wide = wide_null(target);
+    unsafe
+    {
+        let code = ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+        if (code.0 as usize) <= 32
+        {
+            alert(hwnd, "系统没有打开这个链接");
+        }
+    }
+}
+
+struct Clipboard;
+
+impl Drop for Clipboard
+{
+    fn drop(&mut self)
+    {
+        unsafe { let _ = CloseClipboard(); }
+    }
+}
+
+fn copy_text(hwnd: HWND, text: &str) -> windows::core::Result<()>
+{
+    let wide = wide_null(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let bytes = wide.len() * 2;
+    unsafe
+    {
+        OpenClipboard(Some(hwnd))?;
+        let _clipboard = Clipboard;
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
+        let result = (|| -> windows::core::Result<()> {
+            let locked = GlobalLock(memory);
+            if locked.is_null()
+            {
+                return Err(windows::core::Error::from_win32());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), locked as *mut u16, wide.len());
+            let _ = GlobalUnlock(memory);
+            EmptyClipboard()?;
+            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0 as _)))?;
+            Ok(())
+        })();
+        if result.is_err()
+        {
+            let _ = GlobalFree(Some(memory));
+        }
+        result
+    }
+}
+
+fn clipboard_text() -> Option<String>
+{
+    unsafe
+    {
+        OpenClipboard(None).ok()?;
+        let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok();
+        let text = handle.and_then(|handle|
+        {
+            let locked = GlobalLock(HGLOBAL(handle.0 as _));
+            if locked.is_null()
+            {
+                return None;
+            }
+            let count = GlobalSize(HGLOBAL(handle.0 as _)) / 2;
+            let units = std::slice::from_raw_parts(locked.cast::<u16>(), count);
+            let length = units.iter().position(|&u| u == 0).unwrap_or(count);
+            let text = String::from_utf16_lossy(&units[..length]);
+            let _ = GlobalUnlock(HGLOBAL(handle.0 as _));
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn place_ime(hwnd: HWND)
+{
+    let Some(app) = app_mut(hwnd) else
+    {
+        return;
+    };
+    let (x, y) = app.painter.ime_point();
+    unsafe
+    {
+        let context = ImmGetContext(hwnd);
+        if context.0.is_null()
+        {
+            return;
+        }
+        let form = COMPOSITIONFORM
+        {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT { x, y },
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(context, &form);
+        let _ = ImmReleaseContext(hwnd, context);
+    }
+}
+
+fn string_from_pwstr(text: PWSTR) -> String
+{
+    if text.0.is_null()
+    {
+        return String::new();
+    }
+    unsafe
+    {
+        let mut length = 0usize;
+        while *text.0.add(length) != 0
+        {
+            length += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(text.0, length))
+    }
+}
+
+/// App 活在窗口的整个生命周期里，而且只在界面线程碰它。
+fn app_mut(hwnd: HWND) -> Option<&'static mut App>
+{
+    unsafe
+    {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if raw.is_null()
+        {
+            None
+        }
+        else
+        {
+            Some(&mut *raw)
+        }
+    }
+}
+
+fn control_down() -> bool
+{
+    unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+}
+
+fn shift_down() -> bool
+{
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+fn loword(value: LPARAM) -> i32
+{
+    (value.0 & 0xffff) as i16 as i32
+}
+
+fn hiword(value: LPARAM) -> i32
+{
+    ((value.0 >> 16) & 0xffff) as i16 as i32
+}
+
+fn invalidate(hwnd: HWND)
+{
+    unsafe
+    {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+pub(crate) fn alert(hwnd: HWND, text: &str)
+{
+    let wide = wide_null(text);
+    let owner = if hwnd.0.is_null() { None } else { Some(hwnd) };
+    unsafe
+    {
+        MessageBoxW(owner, PCWSTR(wide.as_ptr()), w!("yaswor md reader"), MB_OK | MB_ICONWARNING);
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    #[test]
+    fn local_links_decode_once_and_resolve_against_document()
+    {
+        let base = Some(Path::new(r"C:\docs"));
+        assert_eq!(local_path(base, "图%20片.png").unwrap(), Path::new(r"C:\docs\图 片.png"));
+        assert_eq!(local_path(base, "file:///D:/read.md").unwrap(), Path::new(r"D:\read.md"));
+        assert_eq!(local_path(base, "../a%2520b.md").unwrap(), Path::new(r"C:\docs\..\a%20b.md"));
+    }
+
+    #[test]
+    fn reject_nonlocal_and_ambiguous_paths()
+    {
+        for href in [r"\\server\share\a.png", "//host/a.jpg", "%5c%5chost/share/a.png",
+            r"\\?\C:\img.png", "file://host/share/a.png", "data:image/png", "https://host/a.png",
+            "other:app", "a.exe%00.png", "file.txt:stream.png", "C:relative.png"]
+        {
+            assert!(local_path(Some(Path::new(r"C:\docs")), href).is_none(), "{href}");
+        }
+        assert!(local_path(Some(Path::new(r"\\host\docs")), "pic.png").is_none());
+        assert!(!is_image(Path::new("photo.png.exe")));
+    }
+}
