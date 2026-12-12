@@ -3,7 +3,7 @@
 **简体中文** · [English](README.en.md)
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
-![版本](https://img.shields.io/badge/版本-0.1.0-153944)
+![版本](https://img.shields.io/badge/版本-0.0.1-153944)
 ![体积](https://img.shields.io/badge/GNU-927_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
