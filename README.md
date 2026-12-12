@@ -1,5 +1,7 @@
 # Yaswor MD Reader
 
+**简体中文** · [English](README.en.md)
+
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
 程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **888 KiB**，实际大小随工具链和构建配置变化。
