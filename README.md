@@ -1,0 +1,52 @@
+# Yaswor MD Reader
+
+一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
+
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **888 KiB**，实际大小随工具链和构建配置变化。
+
+## 打开文档
+
+双击 `yaswor-md-reader.exe`，按 `Ctrl + O` 选择 `.md`、`.markdown` 或 `.txt` 文件。也可以把文件拖到窗口里，或在 PowerShell 中传入文件路径。
+
+```powershell
+.\yaswor-md-reader.exe ".\我的笔记.md"
+```
+
+阅读器只读。用其他编辑器修改文件后，按 `Ctrl + R` 重新加载。
+
+## 阅读操作
+
+| 操作 | 快捷键或鼠标 |
+| --- | --- |
+| 下一页 / 上一页 | `Space` / `Shift + Space`，或 `Page Down` / `Page Up` |
+| 上下滚动 | `↑` / `↓` 或鼠标滚轮 |
+| 跳到开头 / 结尾 | `Home` / `End` |
+| 查找 | `Ctrl + F`，输入或粘贴关键词后按 `Enter` |
+| 下一处匹配 | `Enter` 或再次按 `Ctrl + F` |
+| 关闭查找 | `Esc` |
+| 缩放至 85%–180% | `Ctrl + 滚轮`，或 `Ctrl + 加号` / `Ctrl + 减号` |
+| 恢复默认大小 | `Ctrl + 0` |
+| 选择文字 | 拖动选择，双击选词，`Ctrl + A` 全选 |
+| 复制选中文字 | `Ctrl + C` |
+
+## 格式与图片
+
+- 支持标题、引用、列表、任务列表、粗体、斜体、删除线、行内代码和代码块。表格按行显示为文本。
+- 支持 UTF-8 和带 BOM 的 UTF-16 LE。普通无 BOM 文本无法按 UTF-8 解码时，会尝试 GBK。
+- 点击标题锚点可跳到对应章节。相对链接和图片路径以当前文档所在目录为准。
+- 本地图片在后台按需解码，优先加载可见区域。单张预览最多占用 8 MiB 像素数据，位图缓存预算为 64 MiB。点击预览可用系统默认程序查看原图。
+- 不自动加载网页图片或 UNC 共享路径中的图片。点击网页、邮件或本地 PDF 链接时，会调用系统默认程序。
+
+## 从源码构建
+
+在 Windows 上安装 Rust 稳定版及对应的 C/C++ 构建工具。MSVC 工具链需要 Visual Studio 的「使用 C++ 的桌面开发」工作负载和 Windows SDK。GNU 工具链需要确保 MinGW-w64 的 `dlltool.exe` 和 `as.exe` 在 `PATH` 中。
+
+在项目根目录运行以下命令。最后一条命令会用编译出的阅读器打开本文件。
+
+```powershell
+cargo test --locked
+cargo build --release --locked
+.\target\release\yaswor-md-reader.exe .\README.md
+```
+
+项目用 [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) 解析 Markdown，通过 Win32 创建窗口，使用 DirectWrite 排版、Direct2D 绘制，图片解码交给 Windows Imaging Component。运行时无需浏览器内核或 WebView。
