@@ -118,8 +118,51 @@ struct Laid
     cells: Box<[CellLayout]>,
 }
 
+// 每个块只存一个索引。同一文档中路径相同的图片共用尺寸、位图和解码状态。
+#[derive(Default)]
+struct Images
+{
+    by_block: Vec<usize>,
+    sources: Vec<ImageJob>,
+}
+
+impl Images
+{
+    fn new(blocks: &[Block], base: Option<&Path>) -> Self
+    {
+        let mut paths = std::collections::BTreeMap::new();
+        let mut sources: Vec<ImageJob> = Vec::new();
+        let by_block = blocks.iter().enumerate().map(|(i, block)| {
+            let Some(path) = image_path(base, block) else { return usize::MAX };
+            let id = *paths.entry(path).or_insert_with(|| {
+                sources.push(ImageJob { first: i, ..Default::default() });
+                sources.len() - 1
+            });
+            sources[id].last = i;
+            id
+        }).collect();
+        for (path, id) in paths { sources[id].path = path; }
+        Self { by_block, sources }
+    }
+
+    fn get(&self, index: usize) -> Option<&ImageJob>
+    {
+        self.sources.get(*self.by_block.get(index)?)
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut ImageJob>
+    {
+        self.sources.get_mut(*self.by_block.get(index)?)
+    }
+}
+
+#[derive(Default)]
 struct ImageJob
 {
+    first: usize,
+    last: usize,
+    keep: bool,
+    failed: bool,
     path: PathBuf,
     original: Option<(u32, u32)>,
     bitmap: Option<ID2D1Bitmap>,
@@ -158,7 +201,7 @@ pub struct Painter
     brushes: Option<Brushes>,
     fonts: Option<Fonts>,
     blocks: Vec<Block>,
-    jobs: Vec<Option<Box<ImageJob>>>,
+    jobs: Images,
     decoder: Option<Decoder>,
     loading: Option<(u64, usize)>,
     generation: u64,
@@ -224,7 +267,7 @@ impl Painter
                 brushes: None,
                 fonts: None,
                 blocks: Vec::new(),
-                jobs: Vec::new(),
+                jobs: Images::default(),
                 decoder: None,
                 loading: None,
                 generation: 0,
@@ -330,10 +373,7 @@ impl Painter
         self.selecting = false;
         self.hover_link = false;
         self.hover_point = None;
-        self.jobs = blocks
-            .iter()
-            .map(|block| classify_image(base, block).map(Box::new))
-            .collect();
+        self.jobs = Images::new(&blocks, base);
         self.pending_position = None;
         self.outline.headings = blocks.iter().enumerate()
             .filter_map(|(i, b)| matches!(b.kind, Kind::Heading(_)).then_some(i)).collect();
@@ -378,25 +418,28 @@ impl Painter
         let visible = self.laid.partition_point(|l| l.y + l.height < self.scroll_y);
         let mut budget = 64 * 1024 * 1024;
         let mut next = None;
-        let mut keep = visible..visible;
-        // 从视口顶部向下，再向上预取。按同一优先顺序分配预算，避免反复淘汰和加载。
+        // 每张图仅按第一个可见引用计费。缓存中存的是来源编号，不是块编号。
+        for &id in &self.cached { self.jobs.sources[id].keep = false; }
         for i in (visible..end).chain((first..visible).rev())
         {
-            let Some(job) = &self.jobs[i] else { continue };
-            let bytes = if job.bitmap.is_some() { job.bytes } else { crate::image_decode::MAX_BYTES };
-            if bytes > budget { break; }
-            budget -= bytes;
-            keep.start = keep.start.min(i);
-            keep.end = keep.end.max(i + 1);
-            if self.loading.is_none() && next.is_none() && job.bitmap.is_none()
+            let Some(job) = self.jobs.get_mut(i) else { continue };
+            if job.failed || job.keep { continue; }
+            if job.bitmap.is_some()
+            {
+                if job.bytes > budget { continue; }
+                budget -= job.bytes;
+                job.keep = true;
+            }
+            else if self.loading.is_none() && next.is_none() && budget >= crate::image_decode::MAX_BYTES
             {
                 next = Some((i, job.path.clone()));
+                budget -= crate::image_decode::MAX_BYTES;
             }
         }
-        self.cached.retain(|&i| {
-            if keep.contains(&i) { return true; }
-            if let Some(job) = &mut self.jobs[i] { job.bitmap = None; }
-            false
+        self.cached.retain(|&id| {
+            let job = &mut self.jobs.sources[id];
+            if !job.keep { job.bitmap = None; }
+            job.keep
         });
         let Some((index, path)) = next else { return };
         if self.decoder.is_none() { self.decoder = Decoder::start(hwnd); }
@@ -413,36 +456,25 @@ impl Painter
         let Ok(result) = decoder.results.try_recv() else { return };
         let Some((generation, index)) = self.loading.take() else { return };
         if generation != self.generation { return; }
-        let prior = self.image_px(index);
-        if let Some(image) = result
+        let id = self.jobs.by_block[index];
+        // 原请求可能已经滚出视口，但同一张图的另一个引用仍可能在屏幕上。
+        let visible = self.jobs.by_block[self.image_window()].contains(&id);
+        let bitmap = result.as_ref().filter(|_| visible).and_then(|image| self.upload(image));
+        let job = &mut self.jobs.sources[id];
+        let prior = job.original;
+        job.failed = result.is_none() || (visible && bitmap.is_none());
+        job.original = if job.failed { None } else { result.as_ref().map(|image| image.original) };
+        if let (Some(bitmap), Some(image)) = (bitmap, result)
         {
-            // 快速翻页时解码可能滞后。保留已知尺寸，跳过已经离开缓存区的位图上传。
-            if !self.image_window().contains(&index)
-            {
-                if let Some(job) = &mut self.jobs[index]
-                {
-                    job.original = Some(image.original);
-                    if prior == job.original { return; }
-                }
-            }
-            else if let Some(bitmap) = self.upload(&image)
-            {
-                if let Some(job) = &mut self.jobs[index]
-                {
-                    job.original = Some(image.original);
-                    job.bytes = image.pixels.len();
-                    job.bitmap = Some(bitmap);
-                    self.cached.push(index);
-                    if prior == job.original { return; }
-                }
-            }
-            else { self.jobs[index] = None; }
+            job.bytes = image.pixels.len();
+            job.bitmap = Some(bitmap);
+            self.cached.push(id);
         }
-        else { self.jobs[index] = None; }
-        if index < self.laid.len()
+        if prior != job.original && job.last < self.laid.len()
         {
+            let range = job.first..job.last + 1;
             let anchor = self.reading_position();
-            self.position_blocks(index..index + 1);
+            self.position_blocks(range);
             self.restore_position(anchor);
         }
     }
@@ -831,7 +863,7 @@ impl Painter
         {
             if let Some(index) = self.press_image.take()
             {
-                if self.jobs[index].as_ref().is_some_and(|job| job.bitmap.is_some())
+                if self.jobs.get(index).is_some_and(|job| job.bitmap.is_some())
                 {
                     self.preview = Some(preview::Preview::new(index));
                     self.hover_link = false;
@@ -991,9 +1023,10 @@ impl Painter
                     self.close_preview();
                     self.rt = None;
                     self.brushes = None;
-                    for job in self.jobs.iter_mut().flatten()
+                    for job in &mut self.jobs.sources
                     {
                         job.bitmap = None;
+                        job.keep = false;
                     }
                     self.cached.clear();
                 }
@@ -1127,7 +1160,7 @@ impl Painter
                 unsafe { rt.DrawLine(point(x, y), point(right, y), &rule, 1.0, None) };
                 fill_round(rt, &quote, rect(x, y - 1.5, (x + 38.0).min(right), y + 1.5), 1.5);
             }
-            if let Some(bitmap) = self.jobs[index].as_ref().and_then(|job| job.bitmap.as_ref())
+            if let Some(bitmap) = self.jobs.get(index).and_then(|job| job.bitmap.as_ref())
             {
                 let dest = rect(x, top + laid.image_y, x + laid.image_w, top + laid.image_y + laid.image_h);
                 unsafe
@@ -1725,7 +1758,7 @@ impl Painter
 
     fn image_px(&self, index: usize) -> Option<(u32, u32)>
     {
-        self.jobs.get(index)?.as_ref()?.original
+        self.jobs.get(index)?.original
     }
 
     fn upload(&self, image: &CpuImage) -> Option<ID2D1Bitmap>
@@ -1940,7 +1973,7 @@ impl Painter
         {
             return None;
         }
-        let job = self.jobs.get(index)?.as_ref()?;
+        let job = self.jobs.get(index)?;
         job.bitmap.as_ref().map(|_| index)
     }
 
@@ -2036,12 +2069,12 @@ fn effect(capture: bool, redraw: bool, link: Option<String>) -> PointerEffect
     }
 }
 
-fn classify_image(base: Option<&Path>, block: &Block) -> Option<ImageJob>
+fn image_path(base: Option<&Path>, block: &Block) -> Option<PathBuf>
 {
     if block.kind != Kind::Image { return None; }
     let path = crate::local_path(base, block.image_dest.as_deref()?.trim())?;
     if !crate::is_image(&path) { return None; }
-    Some(ImageJob { path, original: None, bitmap: None, bytes: 0 })
+    Some(path)
 }
 
 // 首屏以外先按平均字宽估算行数。代码块额外计入显式换行。
@@ -2640,6 +2673,22 @@ mod tests
         assert_eq!(p.copy_text().as_deref(), Some("😀 中\n[x] done\n🦀"));
         p.select_all();
         assert_eq!(p.copy_text().as_deref(), Some("甲😀 中\n[x] done\n🦀 let n = 1;"));
+        Ok(())
+    }
+
+    #[test]
+    fn image_sources_are_local_to_the_current_document() -> WinResult<()>
+    {
+        let mut p = long_reader("![a](a.png)\n\n![b](b.png)\n\n![again](a.png)\n\n![remote](https://example.org/a.png)")?;
+        assert_eq!(p.jobs.sources.len(), 2);
+        assert!(p.jobs.get(3).is_none());
+        let a = p.jobs.get_mut(0).unwrap();
+        assert_eq!((a.first, a.last), (0, 2));
+        a.original = Some((120, 80));
+        assert_eq!(p.image_px(2), Some((120, 80)));
+        assert_eq!(p.image_px(1), None);
+        p.set_document(parse("![new](a.png)"), None);
+        assert_eq!(p.image_px(0), None);
         Ok(())
     }
 

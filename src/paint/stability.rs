@@ -125,10 +125,40 @@ fn dense_images_and_rapid_switches() -> WinResult<()>
         assert!(p.loading.is_some());
         p.set_document(parse("new document"), root);
         drain(&mut p);
-        assert!(p.cached.is_empty() && p.jobs[0].is_none());
+        assert!(p.cached.is_empty() && p.jobs.get(0).is_none());
         p.paint_inner()?;
     }
+    // 解码期间从首张跳到末张。即使原块已离屏，末张也应直接使用这次结果。
+    let repeated = format!("![first](assets/yaswor.png)\n\n{}![last](assets/yaswor.png)", "body\n\n".repeat(160));
+    p.set_document(parse(&repeated), root);
+    p.schedule_image(window.0);
+    assert!(p.loading.is_some());
+    p.scroll_edge(true);
+    p.prepare_view()?;
+    assert!(!p.image_window().contains(&0));
+    drain(&mut p);
+    let last = p.laid.len() - 1;
+    assert_eq!(p.cached.len(), 1);
+    assert!(p.laid[last].image_h > 0.0);
+    assert_eq!(p.laid[last].image_h, p.laid[0].image_h);
+    assert_eq!(p.scroll_y, p.max_scroll());
+    p.schedule_image(window.0);
+    assert!(p.loading.is_none());
+    let view = p.view();
+    let y = p.laid[last].y + p.laid[last].image_y + p.laid[last].image_h - p.scroll_y - 2.0;
+    assert_eq!(p.image_of(view.origin_x + 2.0, y, &view), Some(last));
+    p.scroll_edge(false);
+    p.schedule_image(window.0);
+    assert!(p.loading.is_none());
+    assert_eq!(p.cached.len(), 1);
+    p.resume((80, 0.0, false));
+    p.schedule_image(window.0);
+    assert!(p.cached.is_empty());
+    assert!(p.image_px(last).is_some());
+
     p.set_document(gallery, root);
+    assert_eq!(p.jobs.sources.len(), 2);
+    let mut requests = 0;
     for i in (0..256).step_by(8)
     {
         p.resume((i, 0.0, false));
@@ -137,16 +167,35 @@ fn dense_images_and_rapid_switches() -> WinResult<()>
             p.prepare_view()?;
             p.schedule_image(window.0);
             if p.loading.is_none() { break; }
+            requests += 1;
             drain(&mut p);
         }
         assert!(p.loading.is_none());
         assert!(!p.cached.is_empty());
-        let bytes: usize = p.cached.iter().map(|&j| p.jobs[j].as_ref().unwrap().bytes).sum();
+        let bytes: usize = p.cached.iter().map(|&j| p.jobs.sources[j].bytes).sum();
         assert!(bytes <= 64 * 1024 * 1024);
-        assert!(p.cached.iter().all(|j| p.image_window().contains(j)));
+        assert!(p.cached.iter().all(|j| p.jobs.by_block[p.image_window()].contains(j)));
         p.paint_inner()?;
     }
+    assert_eq!(requests, 2, "one successful and one failed decode");
+    // 用同一测试位图模拟不同来源，各按 8 MiB 计费，无需实际分配 80 MiB。
+    let bitmap = p.jobs.get(0).unwrap().bitmap.clone().unwrap();
+    let many: String = (0..10).map(|i| format!("![]({i}.png)\n\n![]({i}.png)\n\n")).collect();
+    p.set_document(parse(&many), root);
+    assert_eq!(p.jobs.sources.len(), 10);
+    assert_eq!(p.image_window().len(), 20);
+    for (id, job) in p.jobs.sources.iter_mut().enumerate()
+    {
+        job.bitmap = Some(bitmap.clone());
+        job.bytes = crate::image_decode::MAX_BYTES;
+        p.cached.push(id);
+    }
+    p.schedule_image(window.0);
+    assert_eq!(p.cached, (0..8).collect::<Vec<_>>());
+    assert!(p.jobs.sources[8..].iter().all(|job| job.bitmap.is_none()));
+    p.schedule_image(window.0);
+    assert!(p.loading.is_none());
     p.set_document(Vec::new(), None);
-    assert!(p.jobs.is_empty() && p.cached.is_empty());
+    assert!(p.jobs.sources.is_empty() && p.cached.is_empty());
     Ok(())
 }

@@ -102,7 +102,7 @@ impl Painter
 
     pub fn preview_path(&self) -> Option<&Path>
     {
-        Some(&self.jobs.get(self.preview.as_ref()?.index)?.as_ref()?.path)
+        Some(&self.jobs.get(self.preview.as_ref()?.index)?.path)
     }
 
     pub fn close_preview(&mut self)
@@ -207,7 +207,7 @@ impl Painter
     {
         let (Some(frame), Some(image), Some(fonts)) = (self.frame(), &self.preview, &self.fonts)
             else { return Ok(()) };
-        let Some(bitmap) = self.jobs[image.index].as_ref().and_then(|job| job.bitmap.as_ref())
+        let Some(bitmap) = self.jobs.get(image.index).and_then(|job| job.bitmap.as_ref())
             else { return Ok(()) };
         let w = frame.width;
         let h = frame.height;
@@ -256,7 +256,7 @@ mod tests
         p.px_h = 480;
         p.fonts = Some(p.make_fonts()?);
         p.set_document(crate::document::parse("![photo](photo.png)"), None);
-        p.jobs[0].as_mut().unwrap().original = Some((1600, 2400));
+        p.jobs.get_mut(0).unwrap().original = Some((1600, 2400));
         p.rebuild()?;
         p.scroll_by(120.0);
         let before = (p.scroll_y, p.scale);

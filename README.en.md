@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.2-153944)
-![Size](https://img.shields.io/badge/GNU-1023_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-1029_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **1023 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **1029 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
@@ -110,7 +110,7 @@ The reader parses the full document when you open it and lays out only the text 
 - Add a language name such as `rust`, `python`, `js`, `json`, or `powershell` after the opening code fence for basic syntax highlighting. Unlabeled or unrecognized languages display as plain text.
 - It reads UTF-8 and UTF-16 LE with a byte order mark (BOM). For files without a BOM, it tries GBK if UTF-8 decoding fails.
 - Click a link to a heading to jump to that section. Relative links and image paths resolve from the folder containing the current document.
-- Local images load on demand in the background, with visible images first. Each preview uses up to 8 MiB of pixel data, and the bitmap cache has a 64 MiB budget.
+- Local images load on demand in the background, with visible images first. Each preview uses up to 8 MiB of pixel data, and the bitmap cache has a 64 MiB budget. References to the same local path share a bitmap within a document. When all references move far enough off screen, the reader releases the bitmap and keeps its dimensions. Press `Ctrl + R` to retry after restoring a missing image.
 - The reader skips images hosted on the web or referenced by UNC network paths. Web, email, and local PDF links open in the corresponding default apps.
 
 ## Image preview
