@@ -102,7 +102,7 @@ The reader parses the full document when you open it and lays out only the text 
 
 - The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks. Click **复制** in the top right of a code block to copy the entire snippet with indentation intact.
 - GitHub-style alerts support `NOTE`, `TIP`, `IMPORTANT`, `WARNING` and `CAUTION`.
-- Tables support header rows, column alignment, and wrapping within cells. Copying preserves tabs between columns for pasting into spreadsheets. Wide tables keep their grid and column alignment.
+- Tables size columns using the header and first few rows. They support alternating row shading, column alignment, and wrapping within cells. Copying preserves tabs between columns for pasting into spreadsheets. Wide tables keep their grid and column alignment.
 - Code blocks preserve line breaks. Hover over a long code line or wide table and use `Shift + mouse wheel` or scroll horizontally on a touchpad. You can also drag the bar below the content. Search scrolls matching text into view.
 - A single newline within a paragraph becomes a space. Use two trailing spaces or `<br>` for a hard line break.
 - Add a language name such as `rust`, `python`, `js`, `json`, or `powershell` after the opening code fence for basic syntax highlighting. Unlabeled or unrecognized languages display as plain text.

@@ -1185,6 +1185,7 @@ impl Painter
                     unsafe
                     {
                         if header { rt.FillRectangle(&bounds, &quote_bg); }
+                        else if (index - laid.pan_owner).is_multiple_of(2) { rt.FillRectangle(&bounds, &code_bg); }
                         rt.DrawRectangle(&bounds, &rule, 1.0, None);
                     }
                     for (cell, area) in block.cells.iter().zip(&laid.cells)
@@ -1574,6 +1575,9 @@ impl Painter
         let pivot = if anchor.2 { last } else { anchor.0.min(last) };
         let brushes = self.brushes.as_ref();
         let mut changed = false;
+        // 一次视口排版中相邻行复用列边界，无需给每个正文段落增加缓存字段。
+        let mut owner = usize::MAX;
+        let mut columns = Vec::new();
         let mut measure = |index: usize| -> WinResult<f32> {
             let line = &mut self.laid[index];
             let block = &self.blocks[index];
@@ -1594,9 +1598,14 @@ impl Painter
                 }
                 else
                 {
-                    let full = width.max(block.cells.len() as f32 * 108.0 * self.scale);
-                    line.overflow = full - width;
-                    let (cells, height) = layout_row(&self.dwrite, block, format, full, fonts, brushes)?;
+                    if owner != line.pan_owner || columns.len() != block.cells.len()
+                    {
+                        owner = line.pan_owner;
+                        let em = self.scale * self.style.size as f32;
+                        table_columns(&self.blocks[owner..], block.cells.len(), width, em, &mut columns);
+                    }
+                    line.overflow = (columns[columns.len() - 1] - width).max(0.0);
+                    let (cells, height) = layout_row(&self.dwrite, block, format, &columns, fonts, brushes)?;
                     line.cells = cells;
                     height
                 };
@@ -2153,11 +2162,46 @@ fn apply_chinese(layout: &IDWriteTextLayout, text: &[u16], fonts: &Fonts) -> Win
     Ok(())
 }
 
+// 始终从表头取样，滚动到表格中部或回收表头布局后列宽也不会跳动。
+// 使用 UTF-16 单元格边界，保留单元格内部的制表符。限制取样开销和异常长值的权重。
+fn table_columns(rows: &[Block], count: usize, width: f32, em: f32, edges: &mut Vec<f32>)
+{
+    edges.clear();
+    edges.resize(count, 3.0);
+    for (i, row) in rows.iter().take(24).enumerate()
+    {
+        if row.cells.len() != count || (i > 0 && !matches!(row.kind, Kind::Table { header: false, .. })) { break; }
+        let mut units = row.text.encode_utf16().take(4096);
+        for (cell, weight) in row.cells.iter().zip(edges.iter_mut())
+        {
+            let mut size = 0.0_f32;
+            for u in units.by_ref().take((cell.end - cell.start) as usize)
+            {
+                size += if u < 128 || (0xd800..=0xdfff).contains(&u) { 0.56 } else { 1.0 };
+            }
+            *weight = weight.max(size.min(24.0));
+            if units.next().is_none() { break; }
+        }
+        if matches!(row.kind, Kind::Table { last: true, .. }) { break; }
+    }
+    let full = width.max(count as f32 * em * (108.0 / BODY_SIZE));
+    let base = 4.0 * em;
+    let extra = (full - count as f32 * base) / edges.iter().sum::<f32>();
+    let mut x = 0.0;
+    for edge in edges.iter_mut()
+    {
+        x += base + *edge * extra;
+        *edge = x;
+    }
+    // 避免浮点累计误差产生一条无意义的横向滚动条。
+    if let Some(end) = edges.last_mut() { *end = full; }
+}
+
 fn layout_row(
     factory: &IDWriteFactory,
     block: &Block,
     format: &IDWriteTextFormat,
-    width: f32,
+    columns: &[f32],
     fonts: &Fonts,
     brushes: Option<&Brushes>,
 ) -> WinResult<(Box<[CellLayout]>, f32)>
@@ -2165,11 +2209,12 @@ fn layout_row(
     use pulldown_cmark::Alignment;
     let utf16 = block.utf16();
     let mut cells = Vec::with_capacity(block.cells.len());
-    let col = width / block.cells.len() as f32;
-    let inset = (col * 0.08).min(12.0);
+    let mut left = 0.0;
     let mut height = 0.0_f32;
-    for (i, cell) in block.cells.iter().enumerate()
+    for (cell, &right) in block.cells.iter().zip(columns)
     {
+        let col = right - left;
+        let inset = (col * 0.08).min(12.0);
         let text = &utf16[cell.start as usize..cell.end as usize];
         let layout = unsafe {
             let layout = factory.CreateTextLayout(text, format, (col - inset * 2.0).max(1.0), 100_000.0)?;
@@ -2188,7 +2233,8 @@ fn layout_row(
             layout
         };
         height = height.max(text_metrics(&layout)?.height);
-        cells.push(CellLayout { left: i as f32 * col, right: (i + 1) as f32 * col, inset, layout });
+        cells.push(CellLayout { left, right, inset, layout });
+        left = right;
     }
     Ok((cells.into_boxed_slice(), height))
 }
@@ -2886,6 +2932,43 @@ mod tests
         let x = view.origin_x + view.col - 90.0;
         let hit = p.hit_at(x, y, &view).unwrap();
         assert_eq!(p.link_of(hit.glyph.unwrap()), Some("dest"));
+        Ok(())
+    }
+
+    #[test]
+    fn table_columns_follow_content_and_stay_aligned_after_eviction() -> WinResult<()>
+    {
+        let rows = "|03|短|42|\n".repeat(200);
+        let mut p = long_reader(&format!("|ID|详情|值|\n|-|-|-:|\n|01|🌊海面平静，使用设备A1测得本次结果|12|\n{rows}"))?;
+        let header = &p.laid[0].cells;
+        let edge = header[0].right;
+        assert!(header[1].right - edge > 2.0 * edge);
+        assert_eq!(header[2].right, p.view().col);
+        assert_eq!(p.laid[1].overflow, 0.0);
+        p.scroll_edge(true);
+        p.prepare_view()?;
+        assert!(p.laid[0].cells.is_empty());
+        assert_eq!(p.laid.last().unwrap().cells[1].left, edge);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_table_search_pans_to_link_in_last_column() -> WinResult<()>
+    {
+        let mut p = long_reader("|ID|说明|日期|操作|\n|-|-|-|-|\n|01|中文备注和更多文字|05|[详情](guide.md)|")?;
+        p.px_w = 310;
+        p.rebuild()?;
+        p.find_paste("详情");
+        assert!(p.find_next());
+        assert!(p.laid[0].pan > 0.0);
+        assert_eq!(p.copy_text().as_deref(), Some("详情"));
+        let row = &p.laid[1];
+        let area = &row.cells[3];
+        let view = p.view();
+        let x = view.origin_x + area.left + area.inset + 5.0 - p.laid[0].pan;
+        assert!(x < view.origin_x + view.col);
+        let hit = p.hit_at(x, row.y + row.text_y + 12.0 - p.scroll_y, &view).unwrap();
+        assert_eq!(p.link_of(hit.glyph.unwrap()), Some("guide.md"));
         Ok(())
     }
 
