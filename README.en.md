@@ -4,16 +4,16 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.1-153944)
-![Size](https://img.shields.io/badge/GNU-944_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-971_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **944 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **971 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
-![Light mode showing a Markdown table and highlighted Rust code](assets/preview.png)
+![Document outline, Markdown table, and highlighted Rust code](assets/preview.png)
 
 [View the dark mode screenshot](assets/preview-dark.png)
 
@@ -39,9 +39,18 @@ The reader is read-only. After saving changes in your editor, press `Ctrl + R` t
 | Close the search bar | `Esc` |
 | Zoom (85%–180%) | Hold `Ctrl` and scroll, or use `Ctrl + Plus` / `Ctrl + Minus` |
 | Reset zoom | `Ctrl + 0` |
+| Toggle the document outline | `F6` or `Esc` to close |
 | Toggle light and dark modes | `F8` for the current window |
 | Select text | Drag to select, double-click a word, or press `Ctrl + A` to select all |
 | Copy selected text | `Ctrl + C` |
+
+## Navigation and reading position
+
+Right-click the document to open or reload a file, copy text, search, zoom, or switch themes. Press `F6` to show the outline, then click a heading to jump to it. Scroll over the outline to browse headings independently. In narrow windows the outline closes after you choose a heading.
+
+When you switch files or close the reader normally, it remembers the current block and your position within it. Reopening the same path restores that position. Major edits to the document may affect where you land.
+
+The reader keeps up to 64 entries in `%LOCALAPPDATA%\YasworMdReader\positions.bin`. Each entry contains a path hash and a reading position. File names and document text are omitted. To clear the history, close all reader windows and delete this file.
 
 ## Formats and images
 

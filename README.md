@@ -4,16 +4,16 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![版本](https://img.shields.io/badge/版本-0.0.1-153944)
-![体积](https://img.shields.io/badge/GNU-944_KiB-087e80)
+![体积](https://img.shields.io/badge/GNU-971_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **944 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **971 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
-![浅色模式下的 Markdown 表格与 Rust 代码高亮](assets/preview.png)
+![目录、Markdown 表格与 Rust 代码高亮](assets/preview.png)
 
 [查看深色模式截图](assets/preview-dark.png)
 
@@ -39,9 +39,18 @@
 | 关闭查找 | `Esc` |
 | 缩放至 85%–180% | `Ctrl + 滚轮`，或 `Ctrl + 加号` / `Ctrl + 减号` |
 | 恢复默认大小 | `Ctrl + 0` |
+| 打开或收起文档目录 | `F6`，按 `Esc` 收起 |
 | 切换浅色与深色模式 | `F8`，在当前窗口内生效 |
 | 选择文字 | 拖动选择，双击选词，`Ctrl + A` 全选 |
 | 复制选中文字 | `Ctrl + C` |
+
+## 目录与阅读位置
+
+在正文上右键单击，可以打开文件、重新加载、复制、查找、缩放或切换主题。按 `F6` 显示文档目录，点击标题跳转。鼠标指向目录时，滚轮只滚动目录。窄窗口中，选中章节后目录会自动收起。
+
+切换文件或正常退出时，阅读器会记住上次阅读的段落及段内位置。下次打开相同路径的文件时自动恢复。文件内容有较大改动时，恢复位置可能有偏差。
+
+最多保留 64 条记录，存放在 `%LOCALAPPDATA%\YasworMdReader\positions.bin`。记录包含路径哈希和阅读位置，不含文件名或正文。关闭所有阅读器窗口后删除此文件，即可清空记录。
 
 ## 格式与图片
 

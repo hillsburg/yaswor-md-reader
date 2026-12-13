@@ -3,6 +3,8 @@
 //! 字形走 DirectWrite，合成走 Direct2D。这两套都是系统组件，
 //! 进程起来就能画，不用再加载浏览器或者显卡抽象层。
 
+mod outline;
+
 use std::path::{Path, PathBuf};
 
 use windows::{
@@ -113,6 +115,7 @@ struct ImageJob
 
 struct View
 {
+    panel: f32,
     width: f32,
     view_h: f32,
     col: f32,
@@ -157,6 +160,8 @@ pub struct Painter
     hover_link: bool,
     paint_error_shown: bool,
     dark: bool,
+    outline: outline::Outline,
+    pending_position: Option<crate::positions::Position>,
 }
 
 impl Painter
@@ -213,6 +218,8 @@ impl Painter
                 hover_link: false,
                 paint_error_shown: false,
                 dark: false,
+                outline: outline::Outline::default(),
+                pending_position: None,
             })
         }
     }
@@ -246,6 +253,28 @@ impl Painter
         }
     }
 
+    pub fn bookmark(&self) -> crate::positions::Position
+    {
+        self.pending_position.unwrap_or_else(|| self.reading_position())
+    }
+
+    pub fn resume(&mut self, pos: crate::positions::Position)
+    {
+        let (index, fraction, bottom) = pos;
+        if self.laid.is_empty()
+        {
+            self.pending_position = Some(pos);
+            return;
+        }
+        if pos == (0, 0.0, false) { self.scroll_edge(false); }
+        else if bottom { self.scroll_edge(true); }
+        else if index < self.laid.len() && self.prepare_at(pos).is_ok()
+        {
+            self.scroll_y = self.laid[index].y + fraction * self.laid[index].height;
+            self.scroll_by(0.0);
+        }
+    }
+
     pub fn set_document(&mut self, blocks: Vec<Block>, base: Option<&Path>)
     {
         self.generation = self.generation.wrapping_add(1);
@@ -256,6 +285,11 @@ impl Painter
             .iter()
             .map(|block| classify_image(base, block))
             .collect();
+        self.pending_position = None;
+        self.outline.headings = blocks.iter().enumerate()
+            .filter_map(|(i, b)| matches!(b.kind, Kind::Heading(_)).then_some(i)).collect();
+        self.outline.hover = None;
+        self.outline.scroll = 0.0;
         self.blocks = blocks;
         self.laid.clear();
         self.layout_range = 0..0;
@@ -467,6 +501,7 @@ impl Painter
         let view = self.view();
         let x = px_to_dip(x_px, self.dpi);
         let y = px_to_dip(y_px, self.dpi);
+        if x < view.panel { return; }
         let Some(caret) = self.hit_at(x, y, &view).and_then(|hit| hit.glyph) else
         {
             return;
@@ -490,6 +525,10 @@ impl Painter
         self.selecting = false;
         self.scroll_grab = None;
 
+        if self.outline_press(x, y, &view)
+        {
+            return effect(false, true, None, None);
+        }
         if self.on_thumb_column(x, &view)
         {
             if let Some((thumb_y, thumb_h)) = self.thumb(&view)
@@ -554,12 +593,19 @@ impl Painter
             return true;
         }
         let was = self.hover_link;
+        let previous = self.outline.hover;
+        self.outline.hover = self.outline_hit(x, y, &view);
+        if x < view.panel || view.overlay()
+        {
+            self.hover_link = self.outline.hover.is_some() || (x < view.panel && x > view.panel - 48.0 && y < 58.0);
+            return previous != self.outline.hover || was != self.hover_link;
+        }
         self.hover_link = self
             .hit_at(x, y, &view)
             .and_then(|hit| hit.glyph)
             .and_then(|caret| self.link_of(caret))
             .is_some();
-        was != self.hover_link
+        previous != self.outline.hover || was != self.hover_link
     }
 
     pub fn pointer_up(&mut self) -> PointerEffect
@@ -602,6 +648,7 @@ impl Painter
             let _ = self.find_next();
             return;
         }
+        if self.view().overlay() { self.toggle_outline(); }
         self.find_open = true;
         self.find_miss = false;
         if !self.find_query.is_empty()
@@ -719,6 +766,7 @@ impl Painter
             }
             rt.PopAxisAlignedClip();
             self.draw_scrollbar(&rt, brushes, &view);
+            if self.outline.open { self.draw_outline(&rt, brushes, &view)?; }
             if self.find_open
             {
                 self.draw_find(&rt, brushes, &view)?;
@@ -758,7 +806,7 @@ impl Painter
         let title = as_brush(&brushes.heading)?;
         let muted = as_brush(&brushes.muted)?;
         let accent = as_brush(&brushes.quote)?;
-        let center = view.width * 0.5;
+        let center = view.origin_x + view.col * 0.5;
         let top = (view.view_h * 0.45 - 58.0).max(0.0);
         fill_round(rt, &accent, rect(center - 18.0, top, center + 18.0, top + 3.0), 1.5);
         let mut y = top + 16.0;
@@ -1183,6 +1231,7 @@ impl Painter
         self.laid_col = col;
         self.position_blocks(0..self.laid.len());
         self.restore_position(anchor);
+        if let Some(pos) = self.pending_position.take() { self.resume(pos); }
         self.prepare_view()
     }
 
@@ -1359,11 +1408,17 @@ impl Painter
         let width = px_to_dip(self.px_w as f32, self.dpi).max(1.0);
         let height = px_to_dip(self.px_h as f32, self.dpi).max(1.0);
         let find_h = if self.find_open { FIND_H } else { 0.0 };
-        let margin = (width * 0.055).clamp(GUTTER + 2.0, 56.0);
-        let col = (width - 2.0 * margin).clamp(1.0, COLUMN_MAX);
-        let origin_x = (width - col) * 0.5;
+        let panel = if !self.outline.open { 0.0 }
+            else if width < 720.0 { (width * 0.82).min(300.0) }
+            else { (width * 0.25).clamp(210.0, 290.0) };
+        let reserved = if width >= 720.0 { panel } else { 0.0 };
+        let available = width - reserved;
+        let margin = (available * 0.055).clamp(GUTTER + 2.0, 56.0);
+        let col = (available - 2.0 * margin).clamp(1.0, COLUMN_MAX);
+        let origin_x = reserved + (available - col) * 0.5;
         View
         {
+            panel,
             width,
             view_h: (height - find_h).max(1.0),
             col,
@@ -1383,7 +1438,7 @@ impl Painter
             return None;
         }
         let track = view.view_h;
-        let thumb_h = (track * track / self.total_h).clamp(28.0, track);
+        let thumb_h = (track * track / self.total_h).clamp(28.0_f32.min(track), track);
         let travel = (track - thumb_h).max(1.0);
         let thumb_y = self.scroll_y / self.max_scroll().max(1.0) * travel;
         Some((thumb_y, thumb_h))
@@ -2122,6 +2177,69 @@ mod tests
         let code_block = &p.laid[2001];
         assert!(p.scroll_y > code_block.y + p.view().view_h);
         assert!(code_block.y + code_block.height - p.scroll_y < p.view().view_h);
+        Ok(())
+    }
+
+    #[test]
+    fn outline_jumps_by_index_and_overlays_narrow_windows() -> WinResult<()>
+    {
+        let body = "一段文本\n\n".repeat(50);
+        let mut p = long_reader(&format!("# 文档\n\n## 重名\n\n{body}## 重名\n\n{body}"))?;
+        let full = p.view().col;
+        p.toggle_outline();
+        assert!(p.view().col < full);
+        let target = p.outline.headings[2];
+        p.pointer_down(32.0, 142.0);
+        assert!((p.laid[target].y - p.scroll_y - 16.0).abs() < 0.1);
+        assert!(p.outline_open());
+        p.px_w = 400;
+        p.rebuild()?;
+        let narrow = p.view().col;
+        p.pointer_down(32.0, 75.0);
+        assert!(!p.outline_open());
+        assert_eq!(narrow, p.view().col);
+        assert!(p.scroll_y < DOC_TOP);
+        Ok(())
+    }
+
+    #[test]
+    fn outline_wheel_is_independent_and_new_document_clears_old_rows() -> WinResult<()>
+    {
+        let mut p = long_reader(&"# 标题\n\n".repeat(100))?;
+        p.toggle_outline();
+        p.wheel(50, -1.0);
+        assert!(p.outline.scroll > 0.0);
+        assert_eq!(p.scroll_y, 0.0);
+        p.wheel(500, -1.0);
+        assert!(p.scroll_y > 0.0);
+        p.set_document(parse("无标题文档"), None);
+        assert!(!p.has_headings());
+        assert_eq!(p.outline.scroll, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn positions_restore_after_initial_resize_and_survive_width_changes() -> WinResult<()>
+    {
+        let source = "正文正文正文正文正文正文正文正文正文正文正文正文正文正文正文正文正文正文正文正文\n\n".repeat(120);
+        let mut p = long_reader(&source)?;
+        p.scroll_by(1120.0);
+        let saved = p.bookmark();
+        let mut next = Painter::new()?;
+        next.set_document(parse(&source), None);
+        next.resume(saved);
+        next.px_w = 320;
+        next.px_h = 520;
+        next.fonts = Some(next.make_fonts()?);
+        next.rebuild()?;
+        assert_eq!(next.bookmark().0, saved.0);
+        assert!((next.bookmark().1 - saved.1).abs() < 0.001);
+        next.resume((usize::MAX, 0.0, false));
+        assert_eq!(next.bookmark().0, saved.0);
+        next.resume((0, 0.0, true));
+        assert_eq!(next.scroll_y, next.max_scroll());
+        next.resume((0, 0.0, false));
+        assert_eq!(next.scroll_y, 0.0);
         Ok(())
     }
 

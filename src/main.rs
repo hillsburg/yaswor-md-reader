@@ -8,6 +8,7 @@ mod document;
 mod highlight;
 mod image_decode;
 mod paint;
+mod positions;
 mod util;
 
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ struct App
     hwnd: HWND,
     painter: Painter,
     path: Option<PathBuf>,
+    position_key: Option<u64>,
     hand: HCURSOR,
 }
 
@@ -96,6 +98,7 @@ fn run() -> windows::core::Result<()>
             hwnd: HWND::default(),
             painter: Painter::new()?,
             path: None,
+            position_key: None,
             hand,
         });
         // 所有权交给窗口。WM_NCCREATE 把指针存进 hwnd。
@@ -193,7 +196,9 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     }
                     else
                     {
-                        app.painter.scroll_by(-delta * 72.0);
+                        let mut cursor = POINT { x: loword(lparam), y: hiword(lparam) };
+                        let _ = ScreenToClient(hwnd, &mut cursor);
+                        app.painter.wheel(cursor.x, delta);
                     }
                     invalidate(hwnd);
                 }
@@ -273,12 +278,34 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
+            WM_CONTEXTMENU =>
+            {
+                let mut pt = POINT { x: loword(lparam), y: hiword(lparam) };
+                if lparam.0 == -1
+                {
+                    pt = POINT { x: 32, y: 32 };
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                }
+                else
+                {
+                    let mut local = pt;
+                    let mut bounds = RECT::default();
+                    let _ = ScreenToClient(hwnd, &mut local);
+                    let _ = GetClientRect(hwnd, &mut bounds);
+                    if local.x < 0 || local.y < 0 || local.x >= bounds.right || local.y >= bounds.bottom
+                    {
+                        return DefWindowProcW(hwnd, message, wparam, lparam);
+                    }
+                }
+                show_menu(hwnd, pt);
+                LRESULT(0)
+            }
             WM_KEYDOWN =>
             {
-                // F8 切换主题时忽略按住按键产生的重复消息。
-                if wparam.0 != VK_F8.0 as usize || lparam.0 & (1 << 30) == 0
+                // 切换目录和主题时忽略长按重复消息。
+                if ![VK_F6.0, VK_F8.0].contains(&(wparam.0 as u16)) || lparam.0 & (1 << 30) == 0
                 {
-                    on_key(hwnd, wparam);
+                    on_key(hwnd, wparam.0 as u16, control_down());
                 }
                 LRESULT(0)
             }
@@ -337,7 +364,8 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 if !raw.is_null()
                 {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(raw));
+                    let app = Box::from_raw(raw);
+                    app.save_position();
                 }
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -347,10 +375,46 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
     }
 }
 
-fn on_key(hwnd: HWND, wparam: WPARAM)
+fn show_menu(hwnd: HWND, pt: POINT)
 {
-    let key = wparam.0 as u16;
-    let ctrl = control_down();
+    let Some(app) = app_mut(hwnd) else { return };
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
+    let loaded = app.path.is_some();
+    let items = [
+        (b'O' as u16, "打开文件…\tCtrl+O", true, false),
+        (b'R' as u16, "重新加载\tCtrl+R", loaded, false),
+        (0, "", true, false),
+        (b'C' as u16, "复制\tCtrl+C", app.painter.has_selection(), false),
+        (b'A' as u16, "全选\tCtrl+A", loaded, false),
+        (b'F' as u16, "查找\tCtrl+F", loaded, false),
+        (0, "", true, false),
+        (VK_F6.0, "文档目录\tF6", loaded || app.painter.outline_open(), app.painter.outline_open()),
+        (VK_F8.0, "深色模式\tF8", true, app.painter.is_dark()),
+        (0, "", true, false),
+        (VK_OEM_PLUS.0, "放大\tCtrl++", true, false),
+        (VK_OEM_MINUS.0, "缩小\tCtrl+-", true, false),
+        (b'0' as u16, "恢复原始大小\tCtrl+0", true, false),
+    ];
+    // 菜单会运行嵌套消息循环，先结束对 App 的借用。
+    let command = unsafe {
+        for (id, label, enabled, checked) in items
+        {
+            let mut flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+            if !enabled { flags |= MF_GRAYED; }
+            if checked { flags |= MF_CHECKED; }
+            let text = wide_null(label);
+            let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(text.as_ptr()));
+        }
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            pt.x, pt.y, None, hwnd, None).0;
+        let _ = DestroyMenu(menu);
+        id
+    };
+    if command > 0 { on_key(hwnd, command as u16, true); }
+}
+
+fn on_key(hwnd: HWND, key: u16, ctrl: bool)
+{
     let Some(app) = app_mut(hwnd) else
     {
         return;
@@ -397,6 +461,12 @@ fn on_key(hwnd: HWND, wparam: WPARAM)
 
     match key
     {
+        value if value == VK_F6.0 || (value == VK_ESCAPE.0 && app.painter.outline_open()) =>
+        {
+            app.painter.toggle_outline();
+            invalidate(hwnd);
+            return;
+        }
         value if value == VK_F8.0 =>
         {
             use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -516,6 +586,14 @@ fn on_key(hwnd: HWND, wparam: WPARAM)
 
 impl App
 {
+    fn save_position(&self)
+    {
+        if let Some(key) = self.position_key
+        {
+            let _ = positions::save(key, self.painter.bookmark());
+        }
+    }
+
     fn open_path(&mut self, path: &Path) -> bool
     {
         match read_text(path)
@@ -524,8 +602,19 @@ impl App
             {
                 let blocks = document::parse(&text);
                 drop(text);
-                let base = path.parent();
-                self.painter.set_document(blocks, base);
+                let key = positions::key(path);
+                let position = if Some(key) == self.position_key
+                {
+                    Some(self.painter.bookmark())
+                }
+                else
+                {
+                    self.save_position();
+                    positions::load(key)
+                };
+                self.position_key = Some(key);
+                self.painter.set_document(blocks, path.parent());
+                if let Some(pos) = position { self.painter.resume(pos); }
                 self.path = Some(path.to_path_buf());
                 self.set_title();
                 invalidate(self.hwnd);
