@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![版本](https://img.shields.io/badge/版本-0.0.1-153944)
-![体积](https://img.shields.io/badge/GNU-948_KiB-087e80)
+![体积](https://img.shields.io/badge/GNU-954_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **948 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **954 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
@@ -25,7 +25,7 @@
 .\yaswor-md-reader.exe ".\我的笔记.md"
 ```
 
-阅读器只读。用其他编辑器修改文件后，按 `Ctrl + R` 重新加载。
+阅读器只读。在其他编辑器中保存本地文件后，阅读器会自动刷新，并尽量保留当前阅读位置。预览图片或拖动选区时会暂缓刷新。使用 UNC 共享路径时，请按 `Ctrl + R` 手动刷新。
 
 ## 阅读操作
 
@@ -35,7 +35,8 @@
 | 上下滚动 | `↑` / `↓` 或鼠标滚轮 |
 | 跳到开头 / 结尾 | `Home` / `End` |
 | 查找 | `Ctrl + F`，输入或粘贴关键词后按 `Enter` |
-| 下一处匹配 | `Enter` 或再次按 `Ctrl + F` |
+| 下一处匹配 | `Enter` 或再次按 `Ctrl + F`，查找栏显示当前序号和总数 |
+| 上一处匹配 | `Shift + Enter` |
 | 关闭查找 | `Esc` |
 | 缩放至 85%–180% | `Ctrl + 滚轮`，或 `Ctrl + 加号` / `Ctrl + 减号` |
 | 恢复默认大小 | `Ctrl + 0` |
@@ -56,7 +57,7 @@
 
 打开长文档时，阅读器先解析全文，只对当前屏幕和附近的段落进行精确排版。向下滚动时，滚动条会随段落实测高度略作调整。全文查找和标题跳转可直接进入尚未浏览的章节。
 
-- 支持标题、引用、列表、任务列表、粗体、斜体、删除线、行内代码和代码块。
+- 支持标题、引用、列表、任务列表、粗体、斜体、删除线、行内代码和代码块。点击代码块右上角的“复制”即可复制整段代码，保留缩进。
 - 表格支持表头、列对齐和单元格自动换行。复制时列间用制表符分隔，可直接粘贴到电子表格。列太多、窗口放不下时，按行显示文本。
 - 在代码围栏后标明语言（如 `rust`、`python`、`js`、`json` 或 `powershell`）可启用基础语法高亮。未标明或不识别的语言按纯文本显示。
 - 支持 UTF-8 和带 BOM 的 UTF-16 LE。普通无 BOM 文本无法按 UTF-8 解码时，会尝试 GBK。

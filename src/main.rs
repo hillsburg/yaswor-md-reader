@@ -10,6 +10,7 @@ mod image_decode;
 mod paint;
 mod positions;
 mod util;
+mod watch;
 
 use std::path::{Path, PathBuf};
 
@@ -37,11 +38,15 @@ use crate::util::{percent_decode, wide_null};
 /// 后台解码完成，通知界面线程上传位图。
 const WM_LOAD_IMAGE: u32 = WM_APP + 1;
 
+const RELOAD_TIMER: usize = 1;
+const COPY_TIMER: usize = 2;
+
 struct App
 {
     hwnd: HWND,
     painter: Painter,
     path: Option<PathBuf>,
+    watch: watch::Watch,
     position_key: Option<u64>,
     hand: HCURSOR,
 }
@@ -98,6 +103,7 @@ fn run() -> windows::core::Result<()>
             hwnd: HWND::default(),
             painter: Painter::new()?,
             path: None,
+            watch: watch::Watch::default(),
             position_key: None,
             hand,
         });
@@ -202,6 +208,18 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == RELOAD_TIMER =>
+            {
+                if let Some(app) = app_mut(hwnd) { app.refresh(); }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == COPY_TIMER =>
+            {
+                let _ = KillTimer(Some(hwnd), COPY_TIMER);
+                if let Some(app) = app_mut(hwnd) { app.painter.mark_copied(None); }
+                invalidate(hwnd);
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN =>
             {
                 let _ = SetFocus(Some(hwnd));
@@ -232,6 +250,9 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             WM_LBUTTONUP =>
             {
+                let copy = app_mut(hwnd).and_then(|app| {
+                    app.painter.release_code(loword(lparam) as f32, hiword(lparam) as f32)
+                });
                 if let Some(effect) = app_mut(hwnd).map(|app| app.painter.pointer_up())
                 {
                     // ReleaseCapture 会同步发送 WM_CAPTURECHANGED，不能跨调用持有 App 借用。
@@ -239,6 +260,19 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     if effect.redraw
                     {
                         invalidate(hwnd);
+                    }
+                    if let Some((index, text)) = copy
+                    {
+                        if copy_text(hwnd, &text).is_err()
+                        {
+                            alert(hwnd, "无法复制，请稍后重试。");
+                        }
+                        else
+                        {
+                            if let Some(app) = app_mut(hwnd) { app.painter.mark_copied(Some(index)); }
+                            SetTimer(Some(hwnd), COPY_TIMER, 1300, None);
+                            invalidate(hwnd);
+                        }
                     }
                     if let Some(link) = effect.link
                     {
@@ -249,7 +283,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             WM_CAPTURECHANGED =>
             {
-                if let Some(app) = app_mut(hwnd) { app.painter.stop_preview_drag(); }
+                if let Some(app) = app_mut(hwnd) { app.painter.cancel_drag(); }
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK =>
@@ -470,7 +504,8 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool)
             }
             value if value == VK_RETURN.0 =>
             {
-                app.painter.find_next();
+                if shift_down() { app.painter.find_previous(); }
+                else { app.painter.find_next(); }
                 invalidate(hwnd);
                 return;
             }
@@ -632,8 +667,22 @@ impl App
         }
     }
 
+    fn refresh(&mut self)
+    {
+        let Some(path) = self.path.as_deref() else { return };
+        if !self.painter.can_reload() { return; }
+        let stamp = watch::stamp(path);
+        if !self.watch.ready(stamp) { return; }
+        let Ok(text) = read_text(path) else { return };
+        if watch::stamp(path) != stamp { return; }
+        self.watch = watch::Watch::new(stamp);
+        self.painter.reload(document::parse(&text), path.parent());
+        invalidate(self.hwnd);
+    }
+
     fn open_path(&mut self, path: &Path) -> bool
     {
+        let stamp = watch::stamp(path);
         match read_text(path)
         {
             Ok(text) =>
@@ -641,18 +690,23 @@ impl App
                 let blocks = document::parse(&text);
                 drop(text);
                 let key = positions::key(path);
-                let position = if Some(key) == self.position_key
+                if Some(key) == self.position_key
                 {
-                    Some(self.painter.bookmark())
+                    self.painter.reload(blocks, path.parent());
                 }
                 else
                 {
                     self.save_position();
-                    positions::load(key)
-                };
+                    self.painter.set_document(blocks, path.parent());
+                    if let Some(pos) = positions::load(key) { self.painter.resume(pos); }
+                }
                 self.position_key = Some(key);
-                self.painter.set_document(blocks, path.parent());
-                if let Some(pos) = position { self.painter.resume(pos); }
+                self.watch = watch::Watch::new(stamp);
+                unsafe
+                {
+                    let _ = KillTimer(Some(self.hwnd), RELOAD_TIMER);
+                    if stamp.is_some() { SetTimer(Some(self.hwnd), RELOAD_TIMER, 750, None); }
+                }
                 self.path = Some(path.to_path_buf());
                 self.set_title();
                 invalidate(self.hwnd);

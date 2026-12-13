@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.1-153944)
-![Size](https://img.shields.io/badge/GNU-948_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-954_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **948 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **954 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
@@ -25,7 +25,7 @@ Double-click `yaswor-md-reader.exe` and press `Ctrl + O` to choose a `.md`, `.ma
 .\yaswor-md-reader.exe ".\My Notes.md"
 ```
 
-The reader is read-only. After saving changes in your editor, press `Ctrl + R` to reload the document.
+The reader is read-only. When you save a local file in another editor, the reader reloads it automatically and tries to keep your place. It waits until you close the image preview or finish dragging a selection. For UNC paths, press `Ctrl + R` to reload manually.
 
 ## Reading controls
 
@@ -35,7 +35,8 @@ The reader is read-only. After saving changes in your editor, press `Ctrl + R` t
 | Scroll up / down | `↑` / `↓` or the mouse wheel |
 | Jump to the beginning / end | `Home` / `End` |
 | Find text | Press `Ctrl + F`, type or paste a search term, then press `Enter` |
-| Find the next match | Press `Enter` or `Ctrl + F` again |
+| Find the next match | Press `Enter` or `Ctrl + F` again. The search bar shows the current match number and total. |
+| Find the previous match | `Shift + Enter` |
 | Close the search bar | `Esc` |
 | Zoom (85%–180%) | Hold `Ctrl` and scroll, or use `Ctrl + Plus` / `Ctrl + Minus` |
 | Reset zoom | `Ctrl + 0` |
@@ -56,7 +57,7 @@ The reader keeps up to 64 entries in `%LOCALAPPDATA%\YasworMdReader\positions.bi
 
 The reader parses the full document when you open it and lays out only the text on and near the screen. The scrollbar may adjust slightly as you scroll and measured paragraph heights replace estimates. Search and heading links can take you directly to sections you haven't visited yet.
 
-- The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks.
+- The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks. Click **复制** in the top right of a code block to copy the entire snippet with indentation intact.
 - Tables support header rows, column alignment, and wrapping within cells. Copying preserves tabs between columns for pasting into spreadsheets. Tables with too many columns for the window fall back to text rows.
 - Add a language name such as `rust`, `python`, `js`, `json`, or `powershell` after the opening code fence for basic syntax highlighting. Unlabeled or unrecognized languages display as plain text.
 - It reads UTF-8 and UTF-16 LE with a byte order mark (BOM). For files without a BOM, it tries GBK if UTF-8 decoding fails.

@@ -5,6 +5,7 @@
 
 mod outline;
 mod preview;
+mod search;
 
 use std::path::{Path, PathBuf};
 
@@ -157,7 +158,9 @@ pub struct Painter
     scroll_grab: Option<f32>,
     find_open: bool,
     find_query: String,
-    find_miss: bool,
+    search: Option<search::Search>,
+    copied: Option<usize>,
+    press_code: Option<usize>,
     hover_link: bool,
     paint_error_shown: bool,
     dark: bool,
@@ -216,7 +219,9 @@ impl Painter
                 scroll_grab: None,
                 find_open: false,
                 find_query: String::new(),
-                find_miss: false,
+                search: None,
+                copied: None,
+                press_code: None,
                 hover_link: false,
                 paint_error_shown: false,
                 dark: false,
@@ -283,6 +288,8 @@ impl Painter
         self.cached.clear();
         self.close_preview();
         self.press_image = None;
+        self.copied = None;
+        self.press_code = None;
         self.selecting = false;
         self.hover_link = false;
         self.jobs = blocks
@@ -301,7 +308,7 @@ impl Painter
         self.anchor = None;
         self.caret = None;
         self.scroll_y = 0.0;
-        self.find_miss = false;
+        self.search = None;
         self.laid_col = 0.0;
         if self.px_w > 1
         {
@@ -516,6 +523,66 @@ impl Painter
         self.caret = Some(Caret { block: caret.block, pos: to });
     }
 
+    pub fn cancel_drag(&mut self)
+    {
+        self.stop_preview_drag();
+        self.press_code = None;
+        self.scroll_grab = None;
+        self.selecting = false;
+    }
+
+    pub fn can_reload(&self) -> bool
+    {
+        !self.selecting && self.scroll_grab.is_none() && !self.preview_open() && self.press_code.is_none()
+    }
+
+    pub fn reload(&mut self, blocks: Vec<Block>, base: Option<&Path>)
+    {
+        let mut pos = self.bookmark();
+        if !pos.2 && pos != (0, 0.0, false)
+        {
+            if let Some(old) = self.blocks.get(pos.0)
+            {
+                pos.0 = blocks.iter().enumerate()
+                    .filter(|(_, b)| b.kind == old.kind && b.text == old.text)
+                    .map(|(i, _)| i).min_by_key(|i| i.abs_diff(pos.0))
+                    .unwrap_or_else(|| pos.0.min(blocks.len().saturating_sub(1)));
+            }
+        }
+        self.set_document(blocks, base);
+        self.resume(pos);
+    }
+
+    fn copy_left(&self, view: &View) -> f32
+    {
+        view.origin_x + view.col - CODE_PAD - 42.0 * self.scale
+    }
+
+    fn code_at(&self, x: f32, y: f32, view: &View) -> Option<usize>
+    {
+        if self.preview_open() || view.overlay() || x < view.panel || !(0.0..view.view_h).contains(&y)
+        {
+            return None;
+        }
+        let index = self.laid.partition_point(|l| l.y + l.height <= y + self.scroll_y);
+        let laid = self.laid.get(index)?;
+        let top = laid.y - self.scroll_y + laid.image_y;
+        let left = self.copy_left(view);
+        let block = &self.blocks[index];
+        (block.kind == Kind::Code && !block.text.is_empty() && left >= view.origin_x + laid.indent
+            && (left..left + 42.0 * self.scale).contains(&x)
+            && (top..top + 24.0 * self.scale).contains(&y)).then_some(index)
+    }
+
+    pub fn release_code(&mut self, x: f32, y: f32) -> Option<(usize, String)>
+    {
+        let index = self.press_code.take()?;
+        let hit = self.code_at(px_to_dip(x, self.dpi), px_to_dip(y, self.dpi), &self.view());
+        (hit == Some(index)).then(|| (index, self.blocks[index].text.clone()))
+    }
+
+    pub fn mark_copied(&mut self, index: Option<usize>) { self.copied = index; }
+
     pub fn pointer_down(&mut self, x_px: f32, y_px: f32) -> PointerEffect
     {
         let view = self.view();
@@ -528,6 +595,8 @@ impl Painter
         self.press_image = None;
         self.selecting = false;
         self.scroll_grab = None;
+        self.press_code = self.code_at(x, y, &view);
+        if self.press_code.is_some() { return effect(true, false, None); }
 
         if self.preview_open()
         {
@@ -613,7 +682,7 @@ impl Painter
             .hit_at(x, y, &view)
             .and_then(|hit| hit.glyph)
             .and_then(|caret| self.link_of(caret))
-            .is_some() || self.image_of(x, y, &view).is_some();
+            .is_some() || self.image_of(x, y, &view).is_some() || self.code_at(x, y, &view).is_some();
         previous != self.outline.hover || was != self.hover_link
     }
 
@@ -663,7 +732,7 @@ impl Painter
         }
         if self.view().overlay() { self.toggle_outline(); }
         self.find_open = true;
-        self.find_miss = false;
+        self.search = None;
         if !self.find_query.is_empty()
         {
             let _ = self.find_next();
@@ -673,7 +742,7 @@ impl Painter
     pub fn find_close(&mut self)
     {
         self.find_open = false;
-        self.find_miss = false;
+        self.search = None;
     }
 
     pub fn find_push(&mut self, ch: char)
@@ -683,13 +752,13 @@ impl Painter
             return;
         }
         self.find_query.push(ch);
-        self.find_miss = false;
+        self.search = None;
     }
 
     pub fn find_backspace(&mut self)
     {
         self.find_query.pop();
-        self.find_miss = false;
+        self.search = None;
     }
 
     pub fn find_paste(&mut self, text: &str)
@@ -700,35 +769,7 @@ impl Painter
             return;
         }
         self.find_query.extend(text.chars().take(room as usize));
-        self.find_miss = false;
-    }
-
-    pub fn find_next(&mut self) -> bool
-    {
-        let query = self.find_query.trim().to_string();
-        if query.is_empty() || self.blocks.is_empty()
-        {
-            self.find_miss = !query.is_empty();
-            return false;
-        }
-        let (mut block, mut pos) = self.search_origin();
-        if let Some((found_block, start, end)) = self.search_from(block, pos, &query)
-        {
-            self.apply_found(found_block, start, end);
-            return true;
-        }
-        if block != 0 || pos != 0
-        {
-            block = 0;
-            pos = 0;
-            if let Some((found_block, start, end)) = self.search_from(block, pos, &query)
-            {
-                self.apply_found(found_block, start, end);
-                return true;
-            }
-        }
-        self.find_miss = true;
-        false
+        self.search = None;
     }
 
     pub fn ime_point(&self) -> (i32, i32)
@@ -867,6 +908,7 @@ impl Painter
         let select = as_brush(&brushes.select)?;
         let rule = as_brush(&brushes.rule)?;
         let muted = as_brush(&brushes.muted)?;
+        let accent = as_brush(&brushes.link)?;
 
         let first = self.laid.partition_point(|l| l.y + l.height < self.scroll_y);
         for (index, laid) in self.laid.iter().enumerate().skip(first)
@@ -885,9 +927,15 @@ impl Painter
                 let panel = rect(x - CODE_PAD, content_top - 12.0, right,
                     top + laid.text_y + laid.text_h + 12.0);
                 fill_round(rt, &code_bg, panel, 8.0);
+                let left = self.copy_left(view);
+                if !block.text.is_empty() && left >= x
+                {
+                    let label = if self.copied == Some(index) { "已复制" } else { "复制" };
+                    self.draw_label(rt, &accent, label, left, content_top, 42.0 * self.scale)?;
+                }
                 if !block.lang.is_empty()
                 {
-                    self.draw_label(rt, &muted, &block.lang, x, content_top, right - x - CODE_PAD)?;
+                    self.draw_label(rt, &muted, &block.lang, x, content_top, left - x - 4.0)?;
                 }
             }
             if block.quoted && block.cells.is_empty()
@@ -1093,10 +1141,10 @@ impl Painter
                 None,
             );
         }
-        let status = if self.find_miss { "    没有匹配" } else { "" };
+        let status = self.search.as_ref().map(search::Search::status).unwrap_or_default();
         let line = format!("查找   {}{}", self.find_query, status);
-        let show_hint = view.col > 460.0 * self.scale;
-        let hint_width = if show_hint { 184.0 * self.scale } else { 0.0 };
+        let show_hint = view.col > 570.0 * self.scale;
+        let hint_width = if show_hint { 280.0 * self.scale } else { 0.0 };
         let utf16: Vec<u16> = line.encode_utf16().collect();
         let layout = unsafe
         {
@@ -1116,7 +1164,7 @@ impl Painter
             rt.DrawTextLayout(point(view.origin_x, view.view_h), &layout, &text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if !show_hint { return Ok(()); }
-        let hint = "Enter 下一个    Esc 关闭";
+        let hint = "Enter 下一处    Shift+Enter 上一处    Esc 关闭";
         let hint16: Vec<u16> = hint.encode_utf16().collect();
         let hint_layout = unsafe
         {
@@ -1350,7 +1398,7 @@ impl Painter
                 _ if block.quoted => 10.0,
                 _ => 0.0,
             };
-            let label = if block.lang.is_empty() { 0.0 } else { 24.0 * self.scale };
+            let label = if block.kind == Kind::Code { 24.0 * self.scale } else { 0.0 };
             let width = self.laid_col - self.laid[index].indent - side_padding(block);
             let (image_w, image_h) = self.image_dip(index, width);
             let laid = &mut self.laid[index];
@@ -1592,30 +1640,6 @@ impl Painter
         }
     }
 
-    fn search_origin(&self) -> (usize, u32)
-    {
-        if let Some((_, end)) = self.ordered_carets()
-        {
-            return (end.block, end.pos);
-        }
-        let index = self.laid.partition_point(|l| l.y + l.height <= self.scroll_y);
-        (index, 0)
-    }
-
-    fn search_from(&self, block: usize, pos: u32, query: &str) -> Option<(usize, u32, u32)>
-    {
-        let needle = query.to_lowercase();
-        for (index, candidate) in self.blocks.iter().enumerate().skip(block)
-        {
-            let from = if index == block { pos } else { 0 };
-            if let Some((start, end)) = find_in_block(candidate, from, &needle)
-            {
-                return Some((index, start, end));
-            }
-        }
-        None
-    }
-
     // 从目标块开始实测，再按更新后的坐标跳转。长代码块需要定位到匹配行。
     fn jump_to(&mut self, index: usize, pos: Option<u32>) -> bool
     {
@@ -1644,7 +1668,6 @@ impl Painter
         self.anchor = Some(Caret { block, pos: start });
         self.caret = Some(Caret { block, pos: end });
         self.jump_to(block, Some(start));
-        self.find_miss = false;
     }
 
     fn report(&mut self, hwnd: windows::Win32::Foundation::HWND, error: &windows::core::Error)
@@ -1920,35 +1943,6 @@ struct HitBox
     height: f32,
 }
 
-fn find_in_block(block: &Block, from_utf16: u32, needle_lower: &str) -> Option<(u32, u32)>
-{
-    if needle_lower.is_empty()
-    {
-        return None;
-    }
-    // 大小写转换可能改变 UTF-8 字节数，甚至把一个字符展开为多个字符。
-    let mut units = 0;
-    let mut chars = block.text.chars();
-    while units < from_utf16
-    {
-        units += chars.next()?.len_utf16() as u32;
-    }
-    let rest = chars.as_str();
-    let lower = rest.to_lowercase();
-    let start = lower.find(needle_lower)?;
-    let end = start + needle_lower.len();
-    let mut byte = 0;
-    let mut first = None;
-    for ch in rest.chars()
-    {
-        byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        if byte > start && first.is_none() { first = Some(units); }
-        units += ch.len_utf16() as u32;
-        if byte >= end { return Some((first?, units)); }
-    }
-    None
-}
-
 fn word_bounds(text: &[u16], pos: u32) -> (u32, u32)
 {
     let len = text.len() as u32;
@@ -2128,6 +2122,33 @@ mod tests
         p.fonts = Some(p.make_fonts()?);
         p.set_document(parse(source), None);
         Ok(p)
+    }
+
+    #[test]
+    fn copy_requires_press_and_release_on_same_code_header() -> WinResult<()>
+    {
+        let mut p = long_reader("\x60\x60\x60rust\n  a\nb\n\x60\x60\x60\n\n\x60\x60\x60\n你好\n\x60\x60\x60")?;
+        let x = p.copy_left(&p.view()) + 5.0;
+        for (i, expected) in ["  a\nb", "你好"].iter().enumerate()
+        {
+            let y = p.laid[i].y + p.laid[i].image_y + 4.0;
+            p.pointer_down(x, y);
+            assert!(p.release_code(x, y + 25.0).is_none());
+            p.pointer_down(x, y);
+            assert_eq!(p.release_code(x, y), Some((i, expected.to_string())));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reload_tracks_visible_paragraph_after_insert() -> WinResult<()>
+    {
+        let source = (0..100).map(|i| format!("paragraph {i}\n\n")).collect::<String>();
+        let mut p = long_reader(&source)?;
+        p.resume((20, 0.3, false));
+        p.reload(parse(&format!("# New\n\n{source}")), None);
+        assert_eq!(p.bookmark().0, 21);
+        Ok(())
     }
 
     #[test]
@@ -2333,16 +2354,6 @@ mod tests
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn search_maps_lowercase_expansion_to_original_utf16()
-    {
-        let blocks = parse("İ中😀X İ中");
-        assert_eq!(find_in_block(&blocks[0], 0, "中"), Some((1, 2)));
-        assert_eq!(find_in_block(&blocks[0], 2, "中"), Some((7, 8)));
-        assert_eq!(find_in_block(&blocks[0], 0, "😀x"), Some((2, 5)));
-        assert_eq!(find_in_block(&blocks[0], 0, "i\u{307}"), Some((0, 1)));
     }
 
     #[test]
