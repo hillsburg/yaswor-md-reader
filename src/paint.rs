@@ -127,6 +127,20 @@ struct View
     origin_x: f32,
 }
 
+fn welcome_center(view: &View) -> (f32, f32)
+{
+    (view.origin_x + view.col * 0.5, view.view_h * 0.5 + 12.0)
+}
+
+struct PanBar
+{
+    left: f32,
+    width: f32,
+    start: f32,
+    thumb: f32,
+    y: f32,
+}
+
 /// 一篇文档的排版和绘制状态。只在界面线程使用。
 pub struct Painter
 {
@@ -161,6 +175,8 @@ pub struct Painter
     press_image: Option<usize>,
     preview: Option<preview::Preview>,
     scroll_grab: Option<f32>,
+    pan_grab: Option<(usize, f32)>,
+    open_pressed: bool,
     find_open: bool,
     find_query: String,
     search: Option<search::Search>,
@@ -223,6 +239,8 @@ impl Painter
                 press_image: None,
                 preview: None,
                 scroll_grab: None,
+                pan_grab: None,
+                open_pressed: false,
                 find_open: false,
                 find_query: String::new(),
                 search: None,
@@ -295,6 +313,7 @@ impl Painter
         self.close_preview();
         self.press_image = None;
         self.copied = None;
+        self.cancel_drag();
         self.press_code = None;
         self.selecting = false;
         self.hover_link = false;
@@ -551,12 +570,14 @@ impl Painter
         self.stop_preview_drag();
         self.press_code = None;
         self.scroll_grab = None;
+        self.pan_grab = None;
+        self.open_pressed = false;
         self.selecting = false;
     }
 
     pub fn can_reload(&self) -> bool
     {
-        !self.selecting && self.scroll_grab.is_none() && !self.preview_open() && self.press_code.is_none()
+        !self.selecting && self.scroll_grab.is_none() && self.pan_grab.is_none() && !self.preview_open() && self.press_code.is_none()
     }
 
     pub fn reload(&mut self, blocks: Vec<Block>, base: Option<&Path>)
@@ -618,6 +639,8 @@ impl Painter
         self.press_image = None;
         self.selecting = false;
         self.scroll_grab = None;
+        self.pan_grab = None;
+        self.open_pressed = false;
         self.press_code = self.code_at(x, y, &view);
         if self.press_code.is_some() { return effect(true, false, None); }
 
@@ -629,7 +652,19 @@ impl Painter
         {
             return effect(false, true, None);
         }
-        if self.on_thumb_column(x, &view)
+        if self.open_hit(x, y, &view)
+        {
+            self.open_pressed = true;
+            return effect(true, true, None);
+        }
+        if let Some((index, bar)) = self.pan_hit(x, y, &view)
+        {
+            let grab = if (bar.start..=bar.start + bar.thumb).contains(&x) { x - bar.start } else { bar.thumb * 0.5 };
+            self.pan_grab = Some((index, grab));
+            self.drag_pan(index, x, grab, &view);
+            return effect(true, true, None);
+        }
+        if self.on_thumb_column(x, &view) && y < view.view_h
         {
             if let Some((thumb_y, thumb_h)) = self.thumb(&view)
             {
@@ -675,6 +710,11 @@ impl Painter
         let x = px_to_dip(x_px, self.dpi);
         let y = px_to_dip(y_px, self.dpi);
         if self.preview_open() { return self.preview_move(x, y); }
+        if let Some((index, grab)) = self.pan_grab
+        {
+            self.drag_pan(index, x, grab, &view);
+            return true;
+        }
         if let Some(grab) = self.scroll_grab
         {
             self.drag_thumb(y, grab, &view);
@@ -705,7 +745,8 @@ impl Painter
             .hit_at(x, y, &view)
             .and_then(|hit| hit.glyph)
             .and_then(|caret| self.link_of(caret))
-            .is_some() || self.image_of(x, y, &view).is_some() || self.code_at(x, y, &view).is_some();
+            .is_some() || self.image_of(x, y, &view).is_some() || self.code_at(x, y, &view).is_some()
+            || self.open_hit(x, y, &view) || self.pan_hit(x, y, &view).is_some();
         previous != self.outline.hover || was != self.hover_link
     }
 
@@ -733,6 +774,8 @@ impl Painter
         }
         self.selecting = false;
         self.scroll_grab = None;
+        self.pan_grab = None;
+        self.open_pressed = false;
         effect(false, true, link)
     }
 
@@ -878,38 +921,44 @@ impl Painter
         Ok(())
     }
 
+    fn open_hit(&self, x: f32, y: f32, view: &View) -> bool
+    {
+        let (cx, cy) = welcome_center(view);
+        self.blocks.is_empty() && !view.overlay() && y < view.view_h
+            && (x - cx).abs() <= 96.0 && (y - cy).abs() <= 22.0
+    }
+
+    pub fn release_open(&self, x: f32, y: f32) -> bool
+    {
+        self.open_pressed && self.open_hit(px_to_dip(x, self.dpi), px_to_dip(y, self.dpi), &self.view())
+    }
+
     fn draw_hint(&self, rt: &ID2D1HwndRenderTarget, view: &View) -> WinResult<()>
     {
-        let Some(fonts) = self.fonts.as_ref() else
-        {
-            return Ok(());
-        };
-        let Some(brushes) = self.brushes.as_ref() else
-        {
-            return Ok(());
-        };
-        let title = as_brush(&brushes.heading)?;
-        let muted = as_brush(&brushes.muted)?;
-        let accent = as_brush(&brushes.quote)?;
-        let center = view.origin_x + view.col * 0.5;
-        let top = (view.view_h * 0.45 - 58.0).max(0.0);
-        fill_round(rt, &accent, rect(center - 18.0, top, center + 18.0, top + 3.0), 1.5);
-        let mut y = top + 16.0;
-        for (text, font, brush) in [
-            ("Yaswor MD Reader", &fonts.heading[1], &title),
-            ("拖入 Markdown 文件，或按 Ctrl + O 打开", &fonts.hint, &muted),
-            ("F8  切换深浅色", &fonts.caption, &muted),
+        let (Some(fonts), Some(b)) = (&self.fonts, &self.brushes) else { return Ok(()) };
+        let (cx, cy) = welcome_center(view);
+        let button = rect(cx - 96.0, cy - 22.0, cx + 96.0, cy + 22.0);
+        let bg = if self.open_pressed { &b.select } else { &b.quote_bg };
+        fill_round(rt, &as_brush(bg)?, button, 9.0);
+        let edge = if self.hover_link { &b.link } else { &b.rule };
+        unsafe { rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: button, radiusX: 9.0, radiusY: 9.0 },
+            &as_brush(edge)?, 1.0, None); }
+        for (label, font, brush, middle) in [
+            ("Yaswor MD Reader", &fonts.heading[1], &b.heading, cy - 98.0),
+            ("拖入 Markdown 文件开始阅读", &fonts.hint, &b.muted, cy - 57.0),
+            ("打开文件     Ctrl + O", &fonts.hint, &b.link, cy),
+            ("F6  目录      F8  深色模式      F11  全屏", &fonts.hint, &b.muted, cy + 66.0),
         ]
         {
-            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let utf16: Vec<u16> = label.encode_utf16().collect();
             unsafe
             {
-                let layout = self.dwrite.CreateTextLayout(&utf16, font, view.col, view.view_h)?;
+                let layout = self.dwrite.CreateTextLayout(&utf16, font, view.width, 44.0)?;
                 layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                let mut metrics = DWRITE_TEXT_METRICS::default();
-                layout.GetMetrics(&mut metrics)?;
-                rt.DrawTextLayout(point(view.origin_x, y), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                y += metrics.height + 10.0;
+                layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                rt.DrawTextLayout(point(cx - view.width * 0.5, middle - 22.0), &layout,
+                    &as_brush(brush)?, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
         Ok(())
@@ -1055,14 +1104,13 @@ impl Painter
             if laid.overflow > 0.0
             {
                 unsafe { rt.PopAxisAlignedClip(); }
-                if matches!(block.kind, Kind::Code | Kind::Table { last: true, .. })
+                if let Some(bar) = self.pan_bar(index, view)
                 {
-                    let width = (edge - left).max(1.0);
-                    let thumb = (width * width / (width + laid.overflow)).clamp(24.0_f32.min(width), width);
-                    let start = left + (width - thumb) * pan / laid.overflow;
-                    let bottom = y + laid.text_h + if block.kind == Kind::Code { 5.0 } else { 10.0 };
-                    fill_round(rt, &rule, rect(left, bottom, edge, bottom + 3.0), 1.5);
-                    fill_round(rt, &muted, rect(start, bottom, start + thumb, bottom + 3.0), 1.5);
+                    let active = self.pan_grab.is_some_and(|(i, _)| i == index);
+                    let h = if active { 5.0 } else { 3.0 };
+                    fill_round(rt, &rule, rect(left, bar.y, edge, bar.y + h), 1.5);
+                    fill_round(rt, if active { &accent } else { &muted },
+                        rect(bar.start, bar.y, bar.start + bar.thumb, bar.y + h), 1.5);
                 }
             }
             result?;
@@ -1159,9 +1207,10 @@ impl Painter
         {
             return;
         };
-        let x = view.width - GUTTER + 4.0;
-        let bar = rect(x, thumb_y, x + 5.0, thumb_y + thumb_h);
-        fill_round(rt, &brush, bar, 2.5);
+        let width = if self.scroll_grab.is_some() { 9.0 } else { 5.0 };
+        let x = view.width - (GUTTER + width) * 0.5;
+        let bar = rect(x, thumb_y, x + width, thumb_y + thumb_h);
+        fill_round(rt, &brush, bar, width * 0.5);
     }
 
     fn draw_find(
@@ -1588,6 +1637,40 @@ impl Painter
         let travel = (track - thumb_h).max(1.0);
         let new_thumb = (y - grab).clamp(0.0, travel);
         self.scroll_y = new_thumb / travel * self.max_scroll();
+    }
+
+    fn pan_bar(&self, index: usize, view: &View) -> Option<PanBar>
+    {
+        let line = self.laid.get(index)?;
+        let block = &self.blocks[index];
+        if line.overflow <= 0.0 || !matches!(block.kind, Kind::Code | Kind::Table { last: true, .. })
+        {
+            return None;
+        }
+        let left = view.origin_x + line.indent;
+        let width = (view.col - line.indent - side_padding(block)).max(1.0);
+        let thumb = (width * width / (width + line.overflow)).clamp(24.0_f32.min(width), width);
+        let start = left + (width - thumb) * self.laid[line.pan_owner].pan / line.overflow;
+        let y = line.y - self.scroll_y + line.text_y + line.text_h
+            + if block.kind == Kind::Code { 5.0 } else { 10.0 };
+        Some(PanBar { left, width, start, thumb, y })
+    }
+
+    fn pan_hit(&self, x: f32, y: f32, view: &View) -> Option<(usize, PanBar)>
+    {
+        if y >= view.view_h { return None; }
+        let index = self.laid.partition_point(|l| l.y + l.height <= y + self.scroll_y);
+        let bar = self.pan_bar(index, view)?;
+        ((bar.left..=bar.left + bar.width).contains(&x) && (bar.y - 4.0..=bar.y + 8.0).contains(&y))
+            .then_some((index, bar))
+    }
+
+    fn drag_pan(&mut self, index: usize, x: f32, grab: f32, view: &View)
+    {
+        let Some(bar) = self.pan_bar(index, view) else { return };
+        let fraction = ((x - grab - bar.left) / (bar.width - bar.thumb).max(1.0)).clamp(0.0, 1.0);
+        let owner = self.laid[index].pan_owner;
+        self.laid[owner].pan = fraction * self.laid[index].overflow;
     }
 
     pub fn pan_horizontal(&mut self, x_px: i32, y_px: i32, delta: f32) -> bool
@@ -2101,14 +2184,14 @@ impl Brushes
         set(&self.text,      0x2b353a, 0xdee7e8);
         set(&self.heading,   0x0e2d37, 0xf1f6f5);
         set(&self.muted,     0x576b6f, 0xa3b9bd);
-        set(&self.code_bg,   0xeff2f2, 0x20292f);
+        set(&self.code_bg,   0xeff2f2, 0x242f37);
         set(&self.inline_bg, 0xe7eeed, 0x2b393e);
         set(&self.quote_bg,  0xe8f5f0, 0x1d3435);
         set(&self.quote,     0x129586, 0x52cbbb);
         set(&self.link,      0x006f6c, 0x74e2d1);
-        set(&self.select,    0x9dded3, 0x30575f);
-        set(&self.rule,      0xd2dfdc, 0x3d5056);
-        set(&self.thumb,     0xa1b5b4, 0x60767c);
+        set(&self.select,    0x9dded3, 0x295b65);
+        set(&self.rule,      0xd2dfdc, 0x485e64);
+        set(&self.thumb,     0xa1b5b4, 0x81979c);
         set(&self.find_bg,   0xf5f8f6, 0x202a2e);
         set(&self.syntax[0], 0x794197, 0xd7adff);
         set(&self.syntax[1], 0x006959, 0x84e1b7);
@@ -2417,6 +2500,28 @@ mod tests
         assert_eq!(p.copy_text().as_deref(), Some("指南"));
         p.select_all();
         assert_eq!(p.copy_text().as_deref(), Some("项目\t链接\t数值\n😀\t指南\t42\n空\t\t3"));
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_and_horizontal_drag_use_physical_pixels() -> WinResult<()>
+    {
+        let mut p = long_reader("")?;
+        p.dpi = 144.0;
+        let (x, y) = welcome_center(&p.view());
+        p.pointer_down(x * 1.5, y * 1.5);
+        assert!(p.release_open(x * 1.5, y * 1.5));
+        assert!(!p.release_open(0.0, 0.0));
+        p.pointer_up();
+        p.set_document(parse(&format!("\x60\x60\x60\n{}\n\x60\x60\x60", "abc".repeat(90))), None);
+        let bar = p.pan_bar(0, &p.view()).unwrap();
+        let y = (bar.y + 1.0) * 1.5;
+        assert!(p.pointer_down((bar.start + 5.0) * 1.5, y).capture);
+        assert!(!p.can_reload());
+        p.pointer_move(840.0, y);
+        assert_eq!(p.laid[0].pan, p.laid[0].overflow);
+        p.pointer_up();
+        assert!(p.can_reload());
         Ok(())
     }
 

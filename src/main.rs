@@ -167,6 +167,16 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
+            WM_DPICHANGED =>
+            {
+                // 使用新屏幕建议的物理像素边界。WM_SIZE 同步更新 Direct2D 的 DPI。
+                if let Some(bounds) = (lparam.0 as *const RECT).as_ref().copied()
+                {
+                    let _ = SetWindowPos(hwnd, None, bounds.left, bounds.top,
+                        bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                LRESULT(0)
+            }
             WM_SIZE =>
             {
                 if wparam.0 as u32 != SIZE_MINIMIZED
@@ -261,6 +271,9 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             WM_LBUTTONUP =>
             {
+                let open = app_mut(hwnd).is_some_and(|app| {
+                    app.painter.release_open(loword(lparam) as f32, hiword(lparam) as f32)
+                });
                 let copy = app_mut(hwnd).and_then(|app| {
                     app.painter.release_code(loword(lparam) as f32, hiword(lparam) as f32)
                 });
@@ -272,6 +285,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     {
                         invalidate(hwnd);
                     }
+                    if open { on_key(hwnd, b'O' as u16, true); }
                     if let Some((index, text)) = copy
                     {
                         if copy_text(hwnd, &text).is_err()
@@ -1202,6 +1216,20 @@ pub(crate) fn alert(hwnd: HWND, text: &str)
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn sample_files_decode_and_search_consistently()
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in ["gbk.txt", "utf16le.txt", "utf8-bom.txt"]
+        {
+            let text = read_text(&root.join("samples").join(name)).unwrap();
+            assert!(text.starts_with("# ") && text.contains("港口平安"));
+        }
+        let sample = read_text(&root.join("SAMPLE.md")).unwrap();
+        let blocks = document::parse(&sample);
+        assert_eq!(blocks.iter().map(|b| b.text.matches("灯塔").count()).sum::<usize>(), 4);
+    }
 
     #[test]
     fn recent_files_are_unique_and_bounded()

@@ -4,18 +4,20 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.1-153944)
-![Size](https://img.shields.io/badge/GNU-963_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-967_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **963 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **967 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
 ![Document outline, Markdown table, and highlighted Rust code](assets/preview.png)
 
 [View the dark mode screenshot](assets/preview-dark.png)
+
+[Open the feature sample](SAMPLE.md) · Keep the `assets` and `samples` folders alongside it to try images, links and text encodings.
 
 ## Open a document
 
@@ -63,7 +65,7 @@ The reader parses the full document when you open it and lays out only the text 
 
 - The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks. Click **复制** in the top right of a code block to copy the entire snippet with indentation intact.
 - Tables support header rows, column alignment, and wrapping within cells. Copying preserves tabs between columns for pasting into spreadsheets. Wide tables keep their grid and column alignment.
-- Code blocks preserve line breaks. Hover over a long code line or wide table and use `Shift + mouse wheel` or scroll horizontally on a touchpad. A thin bar shows your position. Search scrolls matching text into view.
+- Code blocks preserve line breaks. Hover over a long code line or wide table and use `Shift + mouse wheel` or scroll horizontally on a touchpad. You can also drag the bar below the content. Search scrolls matching text into view.
 - A single newline within a paragraph becomes a space. Use two trailing spaces or `<br>` for a hard line break.
 - Add a language name such as `rust`, `python`, `js`, `json`, or `powershell` after the opening code fence for basic syntax highlighting. Unlabeled or unrecognized languages display as plain text.
 - It reads UTF-8 and UTF-16 LE with a byte order mark (BOM). For files without a BOM, it tries GBK if UTF-8 decoding fails.
