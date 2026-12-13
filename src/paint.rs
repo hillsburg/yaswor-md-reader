@@ -64,6 +64,7 @@ struct Brushes
     rule: ID2D1SolidColorBrush,
     thumb: ID2D1SolidColorBrush,
     find_bg: ID2D1SolidColorBrush,
+    syntax: [ID2D1SolidColorBrush; 4],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,14 @@ struct Hit
     glyph: Option<Caret>,
 }
 
+struct CellLayout
+{
+    left: f32,
+    right: f32,
+    inset: f32,
+    layout: IDWriteTextLayout,
+}
+
 #[derive(Default)]
 struct Laid
 {
@@ -91,6 +100,7 @@ struct Laid
     image_h: f32,
     indent: f32,
     layout: Option<IDWriteTextLayout>,
+    cells: Box<[CellLayout]>,
 }
 
 struct ImageJob
@@ -146,6 +156,7 @@ pub struct Painter
     find_miss: bool,
     hover_link: bool,
     paint_error_shown: bool,
+    dark: bool,
 }
 
 impl Painter
@@ -201,6 +212,7 @@ impl Painter
                 find_miss: false,
                 hover_link: false,
                 paint_error_shown: false,
+                dark: false,
             })
         }
     }
@@ -367,6 +379,14 @@ impl Painter
     pub fn scroll_edge(&mut self, to_end: bool)
     {
         self.scroll_y = if to_end { self.max_scroll() } else { 0.0 };
+    }
+
+    // DirectWrite 样式引用画刷，原地换色即可保留已排版的内容与阅读位置。
+    pub fn toggle_theme(&mut self) -> bool
+    {
+        self.dark = !self.dark;
+        if let Some(brushes) = &self.brushes { brushes.recolor(self.dark); }
+        self.dark
     }
 
     pub fn zoom(&mut self, steps: f32)
@@ -685,7 +705,7 @@ impl Painter
         unsafe
         {
             rt.BeginDraw();
-            let background = rgb(252, 251, 248);
+            let background = if self.dark { rgb(24, 30, 34) } else { rgb(252, 251, 248) };
             rt.Clear(Some(&background as *const _));
             let clip = rect(0.0, 0.0, view.width, view.view_h);
             rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -745,6 +765,7 @@ impl Painter
         for (text, font, brush) in [
             ("Yaswor MD Reader", &fonts.heading[1], &title),
             ("拖入 Markdown 文件，或按 Ctrl + O 打开", &fonts.hint, &muted),
+            ("F8  切换深浅色", &fonts.caption, &muted),
         ]
         {
             let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -800,7 +821,7 @@ impl Painter
                     self.draw_label(rt, &muted, &block.lang, x, content_top, right - x - CODE_PAD)?;
                 }
             }
-            if block.quoted
+            if block.quoted && block.cells.is_empty()
             {
                 let is_code = block.kind == Kind::Code;
                 let inset = if is_code { 12.0 } else { 10.0 };
@@ -844,18 +865,38 @@ impl Painter
                     );
                 }
             }
+            let y = top + laid.text_y;
+            let header = matches!(block.kind, Kind::Table { header: true, .. });
+            let ink = if header || matches!(block.kind, Kind::Heading(_)) { &heading } else { &text_brush };
+            let draw = |layout: &IDWriteTextLayout, left: f32, span: std::ops::Range<u32>| -> WinResult<()> {
+                let origin = point(left, y);
+                self.draw_inline_code(rt, &inline_bg, layout, block, origin, span.clone())?;
+                self.draw_selection(rt, &select, layout, index, origin, span)?;
+                unsafe {
+                    rt.DrawTextLayout(origin, layout, ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+                Ok(())
+            };
             if let Some(layout) = laid.layout.as_ref()
             {
-                self.draw_inline_code(rt, &inline_bg, layout, block, x, top + laid.text_y)?;
-                self.draw_selection(rt, &select, layout, index, x, top + laid.text_y)?;
+                draw(layout, x, 0..block.utf16.len() as u32)?;
+            }
+            if !laid.cells.is_empty()
+            {
+                let bounds = rect(x, y - 7.0, right - side_padding(block), y + laid.text_h + 7.0);
                 unsafe
                 {
-                    rt.DrawTextLayout(
-                        point(x, top + laid.text_y),
-                        layout,
-                        if matches!(block.kind, Kind::Heading(_)) { &heading } else { &text_brush },
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    );
+                    if header { rt.FillRectangle(&bounds, &quote_bg); }
+                    rt.DrawRectangle(&bounds, &rule, 1.0, None);
+                }
+                for (cell, area) in block.cells.iter().zip(&laid.cells)
+                {
+                    if area.left > 0.0
+                    {
+                        let divider = x + area.left;
+                        unsafe { rt.DrawLine(point(divider, bounds.top), point(divider, bounds.bottom), &rule, 1.0, None); }
+                    }
+                    draw(&area.layout, x + area.left + area.inset, cell.start..cell.end)?;
                 }
             }
         }
@@ -890,17 +931,19 @@ impl Painter
         brush: &ID2D1Brush,
         layout: &IDWriteTextLayout,
         block: &Block,
-        x: f32,
-        y: f32,
+        origin: Vector2,
+        span: std::ops::Range<u32>,
     ) -> WinResult<()>
     {
         if matches!(block.kind, Kind::Code)
         {
             return Ok(());
         }
-        for run in block.runs.iter().filter(|run| run.code && run.length > 0)
+        let first = block.runs.partition_point(|r| r.start < span.start);
+        for run in block.runs[first..].iter().take_while(|r| r.start < span.end)
         {
-            for hit in hit_range(layout, run.start, run.length, x, y)?
+            if !run.code || run.length == 0 { continue; }
+            for hit in hit_range(layout, run.start - span.start, run.length, origin.X, origin.Y)?
             {
                 let inset = 2.0 * self.scale;
                 let area = rect(hit.left - 2.0, hit.top + inset, hit.left + hit.width + 2.0, hit.top + hit.height - inset);
@@ -916,8 +959,8 @@ impl Painter
         brush: &ID2D1Brush,
         layout: &IDWriteTextLayout,
         index: usize,
-        x: f32,
-        y: f32,
+        origin: Vector2,
+        span: std::ops::Range<u32>,
     ) -> WinResult<()>
     {
         let Some((start, end)) = self.ordered_carets() else
@@ -928,7 +971,10 @@ impl Painter
         {
             return Ok(());
         };
-        for hit in hit_range(layout, from, to - from, x, y)?
+        let from = from.max(span.start);
+        let to = to.min(span.end);
+        if from >= to { return Ok(()); }
+        for hit in hit_range(layout, from - span.start, to - from, origin.X, origin.Y)?
         {
             let box_rect = rect(hit.left, hit.top, hit.left + hit.width, hit.top + hit.height);
             unsafe { rt.FillRectangle(&box_rect, brush) };
@@ -1055,7 +1101,7 @@ impl Painter
                 rt.SetDpi(self.dpi, self.dpi);
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             }
-            self.brushes = Some(make_brushes(&rt)?);
+            self.brushes = Some(make_brushes(&rt, self.dark)?);
             self.rt = Some(rt);
             self.fonts = None;
         }
@@ -1154,24 +1200,32 @@ impl Painter
         // 在文末从最后一块向上量，避免估算偏小导致最后几块没有排版。
         let last = self.laid.len() - 1;
         let pivot = if anchor.2 { last } else { anchor.0.min(last) };
-        let link = self.brushes.as_ref().map(|b| &b.link);
+        let brushes = self.brushes.as_ref();
         let mut changed = false;
         let mut measure = |index: usize| -> WinResult<f32> {
             let line = &mut self.laid[index];
             let block = &self.blocks[index];
-            if line.layout.is_none() && !block.utf16.is_empty()
+            if line.layout.is_none() && line.cells.is_empty() && (!block.utf16.is_empty() || !block.cells.is_empty())
             {
                 let width = (view.col - line.indent - side_padding(block)).max(1.0);
-                let layout = layout_block(&self.dwrite, block, format_for(fonts, block), width, self.scale, link)?;
-                if let Some(layout) = layout
+                let format = format_for(fonts, block);
+                // 极宽表格在窄窗口中回退为可换行的制表符文本，避免单字符跨列。
+                let height = if block.cells.is_empty() || width < block.cells.len() as f32 * 32.0 * self.scale
                 {
-                    let mut metrics = DWRITE_TEXT_METRICS::default();
-                    unsafe { layout.GetMetrics(&mut metrics)?; }
-                    changed |= line.text_h != metrics.height;
-                    line.height += metrics.height - line.text_h;
-                    line.text_h = metrics.height;
+                    let layout = layout_block(&self.dwrite, block, format, width, self.scale, brushes)?;
+                    let height = measured_height(&layout)?;
                     line.layout = Some(layout);
+                    height
                 }
+                else
+                {
+                    let (cells, height) = layout_row(&self.dwrite, block, format, width, self.scale, brushes)?;
+                    line.cells = cells;
+                    height
+                };
+                changed |= line.text_h != height;
+                line.height += height - line.text_h;
+                line.text_h = height;
             }
             Ok(line.height)
         };
@@ -1194,7 +1248,11 @@ impl Painter
         let range = start..end;
         for index in self.layout_range.clone()
         {
-            if !range.contains(&index) { self.laid[index].layout = None; }
+            if !range.contains(&index)
+            {
+                self.laid[index].layout = None;
+                self.laid[index].cells = Box::default();
+            }
         }
         self.layout_range = range.clone();
         if changed
@@ -1215,7 +1273,13 @@ impl Painter
             let block = &self.blocks[index];
             let (mut pad_top, pad_bottom) = spacing(block.kind);
             if index == 0 { pad_top = 0.0; }
-            let inner = if block.kind == Kind::Code { 12.0 } else if block.quoted { 10.0 } else { 0.0 };
+            let inner = match block.kind
+            {
+                Kind::Code => 12.0,
+                Kind::Table { .. } => 7.0,
+                _ if block.quoted => 10.0,
+                _ => 0.0,
+            };
             let label = if block.lang.is_empty() { 0.0 } else { 24.0 * self.scale };
             let width = self.laid_col - self.laid[index].indent - side_padding(block);
             let (image_w, image_h) = self.image_dip(index, width);
@@ -1349,11 +1413,22 @@ impl Painter
         let index = self.laid.partition_point(|l| l.y + l.height <= doc_y)
             .min(self.laid.len().checked_sub(1)?);
         let laid = &self.laid[index];
-        let Some(layout) = laid.layout.as_ref() else
+        let mut local_x = x - (view.origin_x + laid.indent);
+        let (layout, offset) = if let Some(layout) = &laid.layout
+        {
+            (layout, 0)
+        }
+        else if !laid.cells.is_empty()
+        {
+            let column = laid.cells.partition_point(|c| c.right <= local_x).min(laid.cells.len() - 1);
+            let area = &laid.cells[column];
+            local_x -= area.left + area.inset;
+            (&area.layout, self.blocks[index].cells[column].start)
+        }
+        else
         {
             return Some(Hit { insertion: Caret { block: index, pos: 0 }, glyph: None });
         };
-        let local_x = x - (view.origin_x + laid.indent);
         let local_y = doc_y - laid.y - laid.text_y;
         let mut trailing = BOOL(0);
         let mut inside = BOOL(0);
@@ -1362,11 +1437,11 @@ impl Painter
         {
             layout.HitTestPoint(local_x, local_y, &mut trailing, &mut inside, &mut metrics).ok()?;
         }
-        let glyph = Caret { block: index, pos: metrics.textPosition };
-        let offset = if trailing.as_bool() { metrics.length } else { 0 };
+        let glyph = Caret { block: index, pos: offset + metrics.textPosition };
+        let advance = if trailing.as_bool() { metrics.length } else { 0 };
         Some(Hit
         {
-            insertion: Caret { block: index, pos: glyph.pos + offset },
+            insertion: Caret { block: index, pos: glyph.pos + advance },
             glyph: (inside.as_bool() && y >= 0.0 && y < view.view_h).then_some(glyph),
         })
     }
@@ -1478,6 +1553,10 @@ impl Painter
             (Some(start), Some(layout)) => hit_range(layout, start, 1, 0.0, 0.0)
                 .ok().and_then(|hits| hits.first().map(|hit| hit.top + line.text_y))
                 .unwrap_or(0.0),
+            (Some(start), None) => self.blocks[index].cells.iter().zip(&line.cells)
+                .find(|(cell, _)| (cell.start..cell.end).contains(&start))
+                .and_then(|(cell, area)| hit_range(&area.layout, start - cell.start, 1, 0.0, 0.0).ok())
+                .and_then(|hits| hits.first().map(|hit| hit.top + line.text_y)).unwrap_or(0.0),
             _ => 0.0,
         };
         self.scroll_y = (line.y + offset - 16.0).clamp(0.0, self.max_scroll());
@@ -1558,6 +1637,7 @@ fn spacing(kind: Kind) -> (f32, f32)
         Kind::Code => (5.0, 15.0),
         Kind::Rule => (12.0, 12.0),
         Kind::Image => (8.0, 12.0),
+        Kind::Table { header, last } => (if header { 6.0 } else { 0.0 }, if last { 14.0 } else { 0.0 }),
         Kind::List => (2.0, 4.0),
         Kind::Paragraph => (2.0, 12.0),
     }
@@ -1578,19 +1658,60 @@ fn format_for<'a>(fonts: &'a Fonts, block: &Block) -> &'a IDWriteTextFormat
     }
 }
 
+fn measured_height(layout: &IDWriteTextLayout) -> WinResult<f32>
+{
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut metrics)?; }
+    Ok(metrics.height)
+}
+
+fn layout_row(
+    factory: &IDWriteFactory,
+    block: &Block,
+    format: &IDWriteTextFormat,
+    width: f32,
+    scale: f32,
+    brushes: Option<&Brushes>,
+) -> WinResult<(Box<[CellLayout]>, f32)>
+{
+    use pulldown_cmark::Alignment;
+    let mut cells = Vec::with_capacity(block.cells.len());
+    let col = width / block.cells.len() as f32;
+    let inset = (col * 0.08).min(12.0);
+    let mut height = 0.0_f32;
+    for (i, cell) in block.cells.iter().enumerate()
+    {
+        let text = &block.utf16[cell.start as usize..cell.end as usize];
+        let layout = unsafe {
+            let layout = factory.CreateTextLayout(text, format, (col - inset * 2.0).max(1.0), 100_000.0)?;
+            layout.SetTextAlignment(match cell.align {
+                Alignment::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                Alignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+            })?;
+            if matches!(block.kind, Kind::Table { header: true, .. }) && !text.is_empty()
+            {
+                layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_RANGE { startPosition: 0, length: cell.end - cell.start })?;
+            }
+            apply_runs(&layout, block, scale, brushes.map(|b| &b.link), cell.start..cell.end)?;
+            layout
+        };
+        height = height.max(measured_height(&layout)?);
+        cells.push(CellLayout { left: i as f32 * col, right: (i + 1) as f32 * col, inset, layout });
+    }
+    Ok((cells.into_boxed_slice(), height))
+}
+
 fn layout_block(
     factory: &IDWriteFactory,
     block: &Block,
     format: &IDWriteTextFormat,
     width: f32,
     scale: f32,
-    link_brush: Option<&ID2D1SolidColorBrush>,
-) -> WinResult<Option<IDWriteTextLayout>>
+    brushes: Option<&Brushes>,
+) -> WinResult<IDWriteTextLayout>
 {
-    if block.utf16.is_empty()
-    {
-        return Ok(None);
-    }
     let layout = unsafe
     {
         factory.CreateTextLayout(&block.utf16, format, width, 100_000.0)?
@@ -1600,13 +1721,21 @@ fn layout_block(
         unsafe
         {
             let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            if let Some(brushes) = brushes
+            {
+                let [keyword, string, number, comment] = &brushes.syntax;
+                let effects = [keyword.cast::<IUnknown>()?, string.cast()?, number.cast()?, comment.cast()?];
+                crate::highlight::scan(&block.lang, &block.text, |kind, start, length| {
+                    layout.SetDrawingEffect(&effects[kind as usize], DWRITE_TEXT_RANGE { startPosition: start, length })
+                })?;
+            }
         }
     }
     unsafe
     {
-        apply_runs(&layout, block, scale, link_brush)?;
+        apply_runs(&layout, block, scale, brushes.map(|b| &b.link), 0..block.utf16.len() as u32)?;
     }
-    Ok(Some(layout))
+    Ok(layout)
 }
 
 unsafe fn apply_runs(
@@ -1614,9 +1743,11 @@ unsafe fn apply_runs(
     block: &Block,
     scale: f32,
     link_brush: Option<&ID2D1SolidColorBrush>,
+    span: std::ops::Range<u32>,
 ) -> WinResult<()>
 {
-    for run in &block.runs
+    let first = block.runs.partition_point(|r| r.start < span.start);
+    for run in block.runs[first..].iter().take_while(|r| r.start < span.end)
     {
         if run.length == 0
         {
@@ -1624,7 +1755,7 @@ unsafe fn apply_runs(
         }
         let range = DWRITE_TEXT_RANGE
         {
-            startPosition: run.start,
+            startPosition: run.start - span.start,
             length: run.length,
         };
         if run.bold
@@ -1798,31 +1929,46 @@ fn text_format(
     }
 }
 
-fn make_brushes(rt: &ID2D1HwndRenderTarget) -> WinResult<Brushes>
+impl Brushes
 {
-    unsafe
+    fn recolor(&self, dark: bool)
     {
-        Ok(Brushes
-        {
-            text: solid(rt, 43, 53, 58)?,
-            heading: solid(rt, 14, 45, 55)?,
-            muted: solid(rt, 87, 107, 111)?,
-            code_bg: solid(rt, 239, 242, 242)?,
-            inline_bg: solid(rt, 231, 238, 237)?,
-            quote_bg: solid(rt, 232, 245, 240)?,
-            quote: solid(rt, 18, 149, 134)?,
-            link: solid(rt, 0, 111, 108)?,
-            select: solid(rt, 157, 222, 211)?,
-            rule: solid(rt, 210, 223, 220)?,
-            thumb: solid(rt, 161, 181, 180)?,
-            find_bg: solid(rt, 245, 248, 246)?,
-        })
+        let set = |brush: &ID2D1SolidColorBrush, day: u32, night: u32| {
+            let c = if dark { night } else { day };
+            unsafe { brush.SetColor(&rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)); }
+        };
+        set(&self.text,      0x2b353a, 0xdee7e8);
+        set(&self.heading,   0x0e2d37, 0xf1f6f5);
+        set(&self.muted,     0x576b6f, 0xa3b9bd);
+        set(&self.code_bg,   0xeff2f2, 0x20292f);
+        set(&self.inline_bg, 0xe7eeed, 0x2b393e);
+        set(&self.quote_bg,  0xe8f5f0, 0x1d3435);
+        set(&self.quote,     0x129586, 0x52cbbb);
+        set(&self.link,      0x006f6c, 0x74e2d1);
+        set(&self.select,    0x9dded3, 0x30575f);
+        set(&self.rule,      0xd2dfdc, 0x3d5056);
+        set(&self.thumb,     0xa1b5b4, 0x60767c);
+        set(&self.find_bg,   0xf5f8f6, 0x202a2e);
+        set(&self.syntax[0], 0x794197, 0xd7adff);
+        set(&self.syntax[1], 0x006959, 0x84e1b7);
+        set(&self.syntax[2], 0xa14421, 0xffb487);
+        set(&self.syntax[3], 0x586e76, 0xa0b4c2);
     }
 }
 
-unsafe fn solid(rt: &ID2D1HwndRenderTarget, red: u8, green: u8, blue: u8) -> WinResult<ID2D1SolidColorBrush>
+fn make_brushes(rt: &ID2D1HwndRenderTarget, dark: bool) -> WinResult<Brushes>
 {
-    rt.CreateSolidColorBrush(&rgb(red, green, blue), None)
+    let brush = || unsafe { rt.CreateSolidColorBrush(&rgb(0, 0, 0), None) };
+    let brushes = Brushes
+    {
+        text: brush()?, heading: brush()?, muted: brush()?,
+        code_bg: brush()?, inline_bg: brush()?, quote_bg: brush()?,
+        quote: brush()?, link: brush()?, select: brush()?,
+        rule: brush()?, thumb: brush()?, find_bg: brush()?,
+        syntax: [brush()?, brush()?, brush()?, brush()?],
+    };
+    brushes.recolor(dark);
+    Ok(brushes)
 }
 
 fn as_brush(brush: &ID2D1SolidColorBrush) -> WinResult<ID2D1Brush>
@@ -1976,6 +2122,49 @@ mod tests
         let code_block = &p.laid[2001];
         assert!(p.scroll_y > code_block.y + p.view().view_h);
         assert!(code_block.y + code_block.height - p.scroll_y < p.view().view_h);
+        Ok(())
+    }
+
+    #[test]
+    fn table_preserves_alignment_links_search_and_selection() -> WinResult<()>
+    {
+        let mut p = long_reader("|项目|链接|数值|\n|:--|:--:|--:|\n|😀|[指南](guide.md)|\x6042\x60|\n|空||3|")?;
+        assert_eq!(p.blocks.len(), 3);
+        assert!(matches!(p.blocks[0].kind, Kind::Table { header: true, last: false }));
+        assert!(matches!(p.blocks[2].kind, Kind::Table { header: false, last: true }));
+        let row = &p.laid[1];
+        assert_eq!(row.cells.len(), 3);
+        assert_eq!(unsafe { row.cells[1].layout.GetTextAlignment() }, DWRITE_TEXT_ALIGNMENT_CENTER);
+        assert_eq!(unsafe { row.cells[2].layout.GetTextAlignment() }, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        let view = p.view();
+        let x = view.origin_x + view.col * 0.5;
+        let hit = p.hit_at(x, row.y + row.text_y + 12.0, &view).unwrap();
+        assert_eq!(p.link_of(hit.glyph.unwrap()), Some("guide.md"));
+        p.find_paste("指南");
+        assert!(p.find_next());
+        assert_eq!(p.copy_text().as_deref(), Some("指南"));
+        let pos = p.scroll_y;
+        assert!(p.toggle_theme());
+        assert_eq!(p.scroll_y, pos);
+        assert_eq!(p.copy_text().as_deref(), Some("指南"));
+        p.select_all();
+        assert_eq!(p.copy_text().as_deref(), Some("项目\t链接\t数值\n😀\t指南\t42\n空\t\t3"));
+        Ok(())
+    }
+
+    #[test]
+    fn table_wraps_long_cells_and_evicts_offscreen_rows() -> WinResult<()>
+    {
+        let rows = "|more|内容|\n".repeat(500);
+        let mut p = long_reader(&format!("|key|value|\n|---|---|\n|one|long text with 很多中文字符 and more words|\n{rows}"))?;
+        p.px_w = 300;
+        p.rebuild()?;
+        assert!(p.laid[1].height > p.laid[0].height);
+        assert_eq!(p.laid[0].cells[1].left, p.laid[1].cells[1].left);
+        p.scroll_edge(true);
+        p.prepare_view()?;
+        assert!(p.laid[1].cells.is_empty());
+        assert_eq!(p.laid.last().unwrap().cells.len(), 2);
         Ok(())
     }
 

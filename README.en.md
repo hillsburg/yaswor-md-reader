@@ -4,16 +4,18 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.1-153944)
-![Size](https://img.shields.io/badge/GNU-932_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-944_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **932 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **944 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
-![Yaswor MD Reader showing bilingual shortcuts and a PowerShell example](assets/preview.png)
+![Light mode showing a Markdown table and highlighted Rust code](assets/preview.png)
+
+[View the dark mode screenshot](assets/preview-dark.png)
 
 ## Open a document
 
@@ -37,6 +39,7 @@ The reader is read-only. After saving changes in your editor, press `Ctrl + R` t
 | Close the search bar | `Esc` |
 | Zoom (85%–180%) | Hold `Ctrl` and scroll, or use `Ctrl + Plus` / `Ctrl + Minus` |
 | Reset zoom | `Ctrl + 0` |
+| Toggle light and dark modes | `F8` for the current window |
 | Select text | Drag to select, double-click a word, or press `Ctrl + A` to select all |
 | Copy selected text | `Ctrl + C` |
 
@@ -44,7 +47,9 @@ The reader is read-only. After saving changes in your editor, press `Ctrl + R` t
 
 The reader parses the full document when you open it and lays out only the text on and near the screen. The scrollbar may adjust slightly as you scroll and measured paragraph heights replace estimates. Search and heading links can take you directly to sections you haven't visited yet.
 
-- The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks. Tables appear as rows of plain text.
+- The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks.
+- Tables support header rows, column alignment, and wrapping within cells. Copying preserves tabs between columns for pasting into spreadsheets. Tables with too many columns for the window fall back to text rows.
+- Add a language name such as `rust`, `python`, `js`, `json`, or `powershell` after the opening code fence for basic syntax highlighting. Unlabeled or unrecognized languages display as plain text.
 - It reads UTF-8 and UTF-16 LE with a byte order mark (BOM). For files without a BOM, it tries GBK if UTF-8 decoding fails.
 - Click a link to a heading to jump to that section. Relative links and image paths resolve from the folder containing the current document.
 - Local images load on demand in the background, with visible images first. Each preview uses up to 8 MiB of pixel data, and the bitmap cache has a 64 MiB budget. Click a preview to open the original in your default image viewer.

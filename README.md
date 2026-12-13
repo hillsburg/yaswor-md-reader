@@ -4,16 +4,18 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![版本](https://img.shields.io/badge/版本-0.0.1-153944)
-![体积](https://img.shields.io/badge/GNU-932_KiB-087e80)
+![体积](https://img.shields.io/badge/GNU-944_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **932 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **944 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
-![Yaswor MD Reader 中的中英文快捷键和 PowerShell 示例](assets/preview.png)
+![浅色模式下的 Markdown 表格与 Rust 代码高亮](assets/preview.png)
+
+[查看深色模式截图](assets/preview-dark.png)
 
 ## 打开文档
 
@@ -37,6 +39,7 @@
 | 关闭查找 | `Esc` |
 | 缩放至 85%–180% | `Ctrl + 滚轮`，或 `Ctrl + 加号` / `Ctrl + 减号` |
 | 恢复默认大小 | `Ctrl + 0` |
+| 切换浅色与深色模式 | `F8`，在当前窗口内生效 |
 | 选择文字 | 拖动选择，双击选词，`Ctrl + A` 全选 |
 | 复制选中文字 | `Ctrl + C` |
 
@@ -44,7 +47,9 @@
 
 打开长文档时，阅读器先解析全文，只对当前屏幕和附近的段落进行精确排版。向下滚动时，滚动条会随段落实测高度略作调整。全文查找和标题跳转可直接进入尚未浏览的章节。
 
-- 支持标题、引用、列表、任务列表、粗体、斜体、删除线、行内代码和代码块。表格按行显示为文本。
+- 支持标题、引用、列表、任务列表、粗体、斜体、删除线、行内代码和代码块。
+- 表格支持表头、列对齐和单元格自动换行。复制时列间用制表符分隔，可直接粘贴到电子表格。列太多、窗口放不下时，按行显示文本。
+- 在代码围栏后标明语言（如 `rust`、`python`、`js`、`json` 或 `powershell`）可启用基础语法高亮。未标明或不识别的语言按纯文本显示。
 - 支持 UTF-8 和带 BOM 的 UTF-16 LE。普通无 BOM 文本无法按 UTF-8 解码时，会尝试 GBK。
 - 点击标题锚点可跳到对应章节。相对链接和图片路径以当前文档所在目录为准。
 - 本地图片在后台按需解码，优先加载可见区域。单张预览最多占用 8 MiB 像素数据，位图缓存预算为 64 MiB。点击预览可用系统默认程序查看原图。

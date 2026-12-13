@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod document;
+mod highlight;
 mod image_decode;
 mod paint;
 mod util;
@@ -274,7 +275,11 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             WM_KEYDOWN =>
             {
-                on_key(hwnd, wparam);
+                // F8 切换主题时忽略按住按键产生的重复消息。
+                if wparam.0 != VK_F8.0 as usize || lparam.0 & (1 << 30) == 0
+                {
+                    on_key(hwnd, wparam);
+                }
                 LRESULT(0)
             }
             WM_CHAR =>
@@ -392,6 +397,18 @@ fn on_key(hwnd: HWND, wparam: WPARAM)
 
     match key
     {
+        value if value == VK_F8.0 =>
+        {
+            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+            let dark = i32::from(app.painter.toggle_theme());
+            unsafe
+            {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    std::ptr::from_ref(&dark).cast(), std::mem::size_of_val(&dark) as u32);
+            }
+            invalidate(hwnd);
+            return;
+        }
         value if ctrl && value == b'O' as u16 =>
         {
             // 对话框会泵消息，先放开 App 的借用。

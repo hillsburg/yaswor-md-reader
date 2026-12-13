@@ -1,9 +1,9 @@
 //! 把 Markdown 收成一块一块的文字。
 //!
 //! 阅读器只需要标题、段落、列表、代码、引用、分隔线和图片。
-//! 表格压成一行行文字，方便扫读，不在这里做网页式排版。
+//! 表格每行一个块，制表符分隔单元格，便于复制到电子表格。
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// 一块在窗口里单独排版的内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,7 @@ pub enum Kind
     List,
     Rule,
     Image,
+    Table { header: bool, last: bool },
 }
 
 /// 一段连续的同一样式。偏移是 UTF-16，和 DirectWrite 的文本范围一致。
@@ -30,8 +31,16 @@ pub struct Run
     pub link: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell
+{
+    pub start: u32,
+    pub end: u32,
+    pub align: Alignment,
+}
+
 /// 解析结果。`text` 与 `utf16` 是同一段文字的两种编码。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Block
 {
     pub kind: Kind,
@@ -41,6 +50,7 @@ pub struct Block
     pub text: String,
     pub utf16: Vec<u16>,
     pub runs: Vec<Run>,
+    pub cells: Box<[Cell]>,
     /// 图片目标。本地路径、网络地址都先原样留下，打开文件时再解析。
     pub image_dest: Option<String>,
 }
@@ -70,11 +80,11 @@ struct Builder
     quote_depth: u32,
     in_cell: bool,
     in_image: bool,
-    header_just_ended: bool,
+    alignment: Vec<Alignment>,
     image_dest: String,
     image_alt: String,
-    cell: String,
-    row: Vec<String>,
+    row: Vec<Cell>,
+    cell_start: u32,
     code_lang: String,
     text: String,
     utf16_len: u32,
@@ -185,6 +195,7 @@ impl Builder
                 self.close_run();
                 self.link = Some(dest_url.to_string());
             }
+            Tag::Image { .. } if self.in_cell => {}
             Tag::Image { dest_url, .. } =>
             {
                 self.flush_pending_paragraph();
@@ -195,11 +206,17 @@ impl Builder
             Tag::TableCell =>
             {
                 self.in_cell = true;
-                self.cell.clear();
+                if !self.row.is_empty()
+                {
+                    self.append("\t");
+                    self.close_run();
+                }
+                self.cell_start = self.utf16_len;
             }
-            Tag::Table(_) =>
+            Tag::Table(align) =>
             {
                 self.flush_pending_paragraph();
+                self.alignment = align;
             }
             Tag::FootnoteDefinition(name) =>
             {
@@ -253,16 +270,26 @@ impl Builder
                 self.close_run();
                 self.link = None;
             }
+            TagEnd::Image if self.in_cell => {}
             TagEnd::Image => self.emit_image(),
             TagEnd::TableCell =>
             {
                 self.in_cell = false;
-                self.row.push(std::mem::take(&mut self.cell));
+                self.close_run();
+                self.row.push(Cell {
+                    start: self.cell_start,
+                    end: self.utf16_len,
+                    align: self.alignment.get(self.row.len()).copied().unwrap_or(Alignment::None),
+                });
             }
-            TagEnd::TableRow => self.emit_row(),
-            TagEnd::TableHead =>
+            TagEnd::TableRow => self.emit_row(false),
+            TagEnd::TableHead => self.emit_row(true),
+            TagEnd::Table =>
             {
-                self.header_just_ended = true;
+                if let Some(Block { kind: Kind::Table { last, .. }, .. }) = self.blocks.last_mut()
+                {
+                    *last = true;
+                }
             }
             TagEnd::FootnoteDefinition =>
             {
@@ -271,8 +298,7 @@ impl Builder
                     self.emit(Kind::Paragraph);
                 }
             }
-            TagEnd::Table
-            | TagEnd::HtmlBlock
+            TagEnd::HtmlBlock
             | TagEnd::MetadataBlock(_)
             | TagEnd::DefinitionList
             | TagEnd::DefinitionListTitle
@@ -289,11 +315,6 @@ impl Builder
             self.image_alt.push_str(text);
             return;
         }
-        if self.in_cell
-        {
-            self.cell.push_str(text);
-            return;
-        }
         self.push_text(text);
     }
 
@@ -308,11 +329,6 @@ impl Builder
 
     fn on_inline_code(&mut self, text: &str)
     {
-        if self.in_cell
-        {
-            self.cell.push_str(text);
-            return;
-        }
         if self.in_image
         {
             self.image_alt.push_str(text);
@@ -407,7 +423,7 @@ impl Builder
 
     fn push_text(&mut self, text: &str)
     {
-        self.insert_marker();
+        if !self.in_cell { self.insert_marker(); }
         self.append(text);
     }
 
@@ -547,6 +563,7 @@ impl Builder
         self.blocks.push(Block
         {
             kind: Kind::Image,
+            cells: Box::default(),
             quoted,
             indent,
             lang: String::new(),
@@ -557,20 +574,14 @@ impl Builder
         });
     }
 
-    fn emit_row(&mut self)
+    fn emit_row(&mut self, header: bool)
     {
-        let cells = std::mem::take(&mut self.row);
-        if cells.iter().all(|cell| cell.trim().is_empty())
-        {
-            return;
-        }
-        self.append(&cells.join("    "));
-        self.emit(Kind::Paragraph);
-        if self.header_just_ended
-        {
-            self.emit_rule();
-            self.header_just_ended = false;
-        }
+        if self.row.is_empty() { return; }
+        let indent = self.lists.iter().filter(|frame| frame.in_item).count() as u8;
+        let mut block = self.make_block(Kind::Table { header, last: false }, indent, String::new());
+        block.cells = std::mem::take(&mut self.row).into_boxed_slice();
+        self.blocks.push(block);
+        self.reset_buf();
     }
 
     fn emit_rule(&mut self)
@@ -586,6 +597,7 @@ impl Builder
             text: String::new(),
             utf16: Vec::new(),
             runs: Vec::new(),
+            cells: Box::default(),
             image_dest: None,
         });
     }
@@ -604,6 +616,7 @@ impl Builder
             text,
             utf16,
             runs,
+            cells: Box::default(),
             image_dest: None,
         }
     }
