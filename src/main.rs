@@ -47,6 +47,8 @@ struct App
     painter: Painter,
     path: Option<PathBuf>,
     watch: watch::Watch,
+    recent: Vec<PathBuf>,
+    fullscreen: Option<Fullscreen>,
     position_key: Option<u64>,
     hand: HCURSOR,
 }
@@ -104,6 +106,8 @@ fn run() -> windows::core::Result<()>
             painter: Painter::new()?,
             path: None,
             watch: watch::Watch::default(),
+            recent: Vec::new(),
+            fullscreen: None,
             position_key: None,
             hand,
         });
@@ -339,8 +343,8 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             WM_KEYDOWN =>
             {
-                // 切换目录和主题时忽略长按重复消息。
-                if ![VK_F6.0, VK_F8.0].contains(&(wparam.0 as u16)) || lparam.0 & (1 << 30) == 0
+                // 切换阅读模式时忽略长按重复消息。
+                if ![VK_F6.0, VK_F7.0, VK_F8.0, VK_F11.0].contains(&(wparam.0 as u16)) || lparam.0 & (1 << 30) == 0
                 {
                     on_key(hwnd, wparam.0 as u16, control_down());
                 }
@@ -412,6 +416,80 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
     }
 }
 
+struct Fullscreen
+{
+    placement: WINDOWPLACEMENT,
+    style: isize,
+    outline: bool,
+}
+
+fn toggle_fullscreen(hwnd: HWND)
+{
+    let Some(app) = app_mut(hwnd) else { return };
+    // 改变窗口边框和尺寸会同步触发 WM_SIZE，不跨调用持有 App 借用。
+    unsafe
+    {
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        if let Some(saved) = app.fullscreen.take()
+        {
+            if saved.outline != app.painter.outline_open() { app.painter.toggle_outline(); }
+            SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
+            let _ = SetWindowPlacement(hwnd, &saved.placement);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE);
+        }
+        else
+        {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default()
+            };
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut placement).is_err() ||
+                !GetMonitorInfoW(monitor, &mut info).as_bool() { return; }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let outline = app.painter.outline_open();
+            if outline { app.painter.toggle_outline(); }
+            app.fullscreen = Some(Fullscreen { placement, style, outline });
+            let r = info.rcMonitor;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
+            if SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags).is_err()
+            {
+                toggle_fullscreen(hwnd);
+            }
+        }
+    }
+    invalidate(hwnd);
+}
+
+const RECENT_ID: usize = 1000;
+
+fn remember(recent: &mut Vec<PathBuf>, path: &Path)
+{
+    recent.retain(|item| item != path);
+    recent.insert(0, path.to_owned());
+    recent.truncate(8);
+}
+
+fn append_recent(menu: HMENU, recent: &[PathBuf])
+{
+    unsafe
+    {
+        let Ok(sub) = CreatePopupMenu() else { return };
+        for (i, path) in recent.iter().enumerate()
+        {
+            let label = path.display().to_string().replace('&', "&&");
+            let label = wide_null(&format!("&{}  {label}", i + 1));
+            let _ = AppendMenuW(sub, MF_STRING, RECENT_ID + i, PCWSTR(label.as_ptr()));
+        }
+        if AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("最近打开")).is_err()
+        {
+            let _ = DestroyMenu(sub);
+        }
+    }
+}
+
 fn show_menu(hwnd: HWND, pt: POINT)
 {
     let Some(app) = app_mut(hwnd) else { return };
@@ -436,16 +514,20 @@ fn show_menu(hwnd: HWND, pt: POINT)
         (b'F' as u16, "查找\tCtrl+F", loaded, false),
         (0, "", true, false),
         (VK_F6.0, "文档目录\tF6", loaded || app.painter.outline_open(), app.painter.outline_open()),
+        (VK_F7.0, "舒展排版\tF7", true, app.painter.spacious()),
+        (VK_F11.0, "全屏阅读\tF11", true, app.fullscreen.is_some()),
         (VK_F8.0, "深色模式\tF8", true, app.painter.is_dark()),
         (0, "", true, false),
         (VK_OEM_PLUS.0, "放大\tCtrl++", true, false),
         (VK_OEM_MINUS.0, "缩小\tCtrl+-", true, false),
         (b'0' as u16, "恢复原始大小\tCtrl+0", true, false),
     ] };
+    let recent = app.recent.clone();
     // 菜单会运行嵌套消息循环，先结束对 App 的借用。
     let command = unsafe {
         for &(id, label, enabled, checked) in items
         {
+            if id == b'R' as u16 && !recent.is_empty() { append_recent(menu, &recent); }
             let mut flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
             if !enabled { flags |= MF_GRAYED; }
             if checked { flags |= MF_CHECKED; }
@@ -457,7 +539,14 @@ fn show_menu(hwnd: HWND, pt: POINT)
         let _ = DestroyMenu(menu);
         id
     };
-    if command > 0 { on_key(hwnd, command as u16, true); }
+    if command as usize >= RECENT_ID
+    {
+        if let Some(path) = recent.get(command as usize - RECENT_ID)
+        {
+            if let Some(app) = app_mut(hwnd) { app.open_path(path); }
+        }
+    }
+    else if command > 0 { on_key(hwnd, command as u16, true); }
 }
 
 fn on_key(hwnd: HWND, key: u16, ctrl: bool)
@@ -534,6 +623,18 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool)
 
     match key
     {
+        value if value == VK_F11.0 || (value == VK_ESCAPE.0 && app.fullscreen.is_some()
+            && !app.painter.outline_open()) =>
+        {
+            toggle_fullscreen(hwnd);
+            return;
+        }
+        value if value == VK_F7.0 =>
+        {
+            if app.painter.toggle_spacing().is_err() { alert(hwnd, "无法切换排版。"); }
+            invalidate(hwnd);
+            return;
+        }
         value if value == VK_F6.0 || (value == VK_ESCAPE.0 && app.painter.outline_open()) =>
         {
             app.painter.toggle_outline();
@@ -707,6 +808,7 @@ impl App
                     let _ = KillTimer(Some(self.hwnd), RELOAD_TIMER);
                     if stamp.is_some() { SetTimer(Some(self.hwnd), RELOAD_TIMER, 750, None); }
                 }
+                remember(&mut self.recent, path);
                 self.path = Some(path.to_path_buf());
                 self.set_title();
                 invalidate(self.hwnd);
@@ -1093,6 +1195,18 @@ pub(crate) fn alert(hwnd: HWND, text: &str)
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn recent_files_are_unique_and_bounded()
+    {
+        let mut recent = Vec::new();
+        for i in 0..10 { remember(&mut recent, Path::new(&format!("{i}.md"))); }
+        remember(&mut recent, Path::new("5.md"));
+        assert_eq!(recent.len(), 8);
+        assert_eq!(recent[0], Path::new("5.md"));
+        assert_eq!(recent[1], Path::new("9.md"));
+        assert_eq!(recent[7], Path::new("2.md"));
+    }
 
     #[test]
     fn local_links_decode_once_and_resolve_against_document()

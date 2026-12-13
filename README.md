@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![版本](https://img.shields.io/badge/版本-0.0.1-153944)
-![体积](https://img.shields.io/badge/GNU-954_KiB-087e80)
+![体积](https://img.shields.io/badge/GNU-959_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **954 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **959 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
@@ -41,6 +41,8 @@
 | 缩放至 85%–180% | `Ctrl + 滚轮`，或 `Ctrl + 加号` / `Ctrl + 减号` |
 | 恢复默认大小 | `Ctrl + 0` |
 | 打开或收起文档目录 | `F6`，按 `Esc` 收起 |
+| 切换舒展排版 | `F7` 缩窄正文栏、增大行距，英文正文使用 Georgia 字体 |
+| 全屏阅读 | `F11` 进入或退出，退出时恢复原窗口和目录状态 |
 | 切换浅色与深色模式 | `F8`，在当前窗口内生效 |
 | 选择文字 | 拖动选择，双击选词，`Ctrl + A` 全选 |
 | 复制选中文字 | `Ctrl + C` |
@@ -51,7 +53,9 @@
 
 切换文件或正常退出时，阅读器会记住上次阅读的段落及段内位置。下次打开相同路径的文件时自动恢复。文件内容有较大改动时，恢复位置可能有偏差。
 
-最多保留 64 条记录，存放在 `%LOCALAPPDATA%\YasworMdReader\positions.bin`。记录包含路径哈希和阅读位置，不含文件名或正文。关闭所有阅读器窗口后删除此文件，即可清空记录。
+右键点击正文，选择“最近打开”即可切换到当前窗口最近打开的 8 个文件之一。此列表仅保存在内存中，关闭窗口后清空。
+
+阅读位置最多保留 64 条记录，存放在 `%LOCALAPPDATA%\YasworMdReader\positions.bin`。记录包含路径哈希和阅读位置，不含文件名或正文。关闭所有阅读器窗口后删除此文件，即可清空记录。
 
 ## 格式与图片
 

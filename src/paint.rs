@@ -143,6 +143,7 @@ pub struct Painter
     px_w: u32,
     px_h: u32,
     scale: f32,
+    spacious: bool,
     scroll_y: f32,
     total_h: f32,
     laid_col: f32,
@@ -204,6 +205,7 @@ impl Painter
                 px_w: 1,
                 px_h: 1,
                 scale: 1.0,
+                spacious: false,
                 scroll_y: 0.0,
                 total_h: 0.0,
                 laid_col: 0.0,
@@ -432,6 +434,23 @@ impl Painter
         self.dark = !self.dark;
         if let Some(brushes) = &self.brushes { brushes.recolor(self.dark); }
         self.dark
+    }
+
+    pub fn spacious(&self) -> bool { self.spacious }
+
+    pub fn toggle_spacing(&mut self) -> WinResult<()>
+    {
+        self.spacious = !self.spacious;
+        match self.make_fonts()
+        {
+            Ok(fonts) => self.fonts = Some(fonts),
+            Err(error) =>
+            {
+                self.spacious = !self.spacious;
+                return Err(error);
+            }
+        }
+        self.rebuild()
     }
 
     pub fn zoom(&mut self, steps: f32)
@@ -1245,15 +1264,17 @@ impl Painter
     {
         let scale = self.scale;
         let heading = HEADINGS.iter()
-            .map(|size| text_format(&self.dwrite, "Segoe UI", size * scale, true))
+            .map(|size| text_format(&self.dwrite, "Segoe UI", size * scale, true, 1.36))
             .collect::<WinResult<Vec<_>>>()?;
+        let family = if self.spacious { "Georgia" } else { "Segoe UI" };
+        let body = text_format(&self.dwrite, family, BODY_SIZE * scale, false, body_line(self.spacious))?;
         Ok(Fonts
         {
-            body: text_format(&self.dwrite, "Segoe UI", BODY_SIZE * scale, false)?,
+            body,
             heading,
-            code: text_format(&self.dwrite, "Consolas", CODE_SIZE * scale, false)?,
-            caption: text_format(&self.dwrite, "Microsoft YaHei UI", 12.5 * scale, false)?,
-            hint: text_format(&self.dwrite, "Segoe UI", 15.0, false)?,
+            code: text_format(&self.dwrite, "Consolas", CODE_SIZE * scale, false, 1.65)?,
+            caption: text_format(&self.dwrite, "Microsoft YaHei UI", 12.5 * scale, false, 1.65)?,
+            hint: text_format(&self.dwrite, "Segoe UI", 15.0, false, 1.65)?,
         })
     }
 
@@ -1294,7 +1315,7 @@ impl Painter
             let pad = side_padding(block);
             let depth = block.indent.saturating_sub(1) as f32;
             let indent = pad + (depth * 22.0).min((col - 2.0 * pad - 80.0).max(0.0));
-            let text_h = estimate_height(block, col - indent - pad, self.scale);
+            let text_h = estimate_height(block, col - indent - pad, self.scale, self.spacious);
             self.laid.push(Laid { indent, text_h, ..Default::default() });
         }
         self.laid_col = col;
@@ -1483,7 +1504,7 @@ impl Painter
         let reserved = if width >= 720.0 { panel } else { 0.0 };
         let available = width - reserved;
         let margin = (available * 0.055).clamp(GUTTER + 2.0, 56.0);
-        let col = (available - 2.0 * margin).clamp(1.0, COLUMN_MAX);
+        let col = (available - 2.0 * margin).clamp(1.0, if self.spacious { 680.0 } else { COLUMN_MAX });
         let origin_x = reserved + (available - col) * 0.5;
         View
         {
@@ -1700,7 +1721,9 @@ fn classify_image(base: Option<&Path>, block: &Block) -> Option<ImageJob>
 }
 
 // 首屏以外先按平均字宽估算行数。代码块额外计入显式换行。
-fn estimate_height(block: &Block, width: f32, scale: f32) -> f32
+fn body_line(spacious: bool) -> f32 { if spacious { 1.95 } else { 1.65 } }
+
+fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool) -> f32
 {
     if block.utf16.is_empty() { return 0.0; }
     let size = match block.kind
@@ -1715,7 +1738,12 @@ fn estimate_height(block: &Block, width: f32, scale: f32) -> f32
     {
         rows = rows.max(block.text.lines().count() as f32);
     }
-    rows * size * if matches!(block.kind, Kind::Heading(_)) { 1.36 } else { 1.65 }
+    rows * size * match block.kind
+    {
+        Kind::Heading(_) => 1.36,
+        Kind::Code => 1.65,
+        _ => body_line(spacious),
+    }
 }
 
 fn side_padding(block: &Block) -> f32
@@ -1977,6 +2005,7 @@ fn text_format(
     family: &str,
     size: f32,
     bold: bool,
+    line: f32,
 ) -> WinResult<IDWriteTextFormat>
 {
     let name = crate::util::wide_null(family);
@@ -1992,7 +2021,6 @@ fn text_format(
             w!("zh-CN"),
         )?;
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-        let line = if bold { 1.36 } else { 1.65 };
         format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * line, size * (line * 0.5 + 0.36))?;
         Ok(format)
     }
@@ -2148,6 +2176,23 @@ mod tests
         p.resume((20, 0.3, false));
         p.reload(parse(&format!("# New\n\n{source}")), None);
         assert_eq!(p.bookmark().0, 21);
+        Ok(())
+    }
+
+    #[test]
+    fn spacious_layout_narrows_body_and_keeps_reading_position() -> WinResult<()>
+    {
+        let mut p = long_reader(&"阅读示例 Sample\n\n".repeat(120))?;
+        p.resume((30, 0.25, false));
+        let width = p.view().col;
+        let height = p.laid[30].text_h;
+        p.toggle_spacing()?;
+        assert!(p.view().col < width);
+        assert!(p.laid[30].text_h > height);
+        assert_eq!(p.bookmark().0, 30);
+        p.toggle_spacing()?;
+        assert_eq!(p.view().col, width);
+        assert_eq!(p.bookmark().0, 30);
         Ok(())
     }
 
