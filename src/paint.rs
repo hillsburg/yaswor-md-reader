@@ -4,6 +4,7 @@
 //! 进程起来就能画，不用再加载浏览器或者显卡抽象层。
 
 mod outline;
+mod preview;
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,6 @@ pub struct PointerEffect
     pub capture: bool,
     pub redraw: bool,
     pub link: Option<String>,
-    pub image: Option<PathBuf>,
 }
 
 struct Fonts
@@ -152,7 +152,8 @@ pub struct Painter
     press_y: f32,
     press_moved: bool,
     press_link: Option<String>,
-    press_image: Option<PathBuf>,
+    press_image: Option<usize>,
+    preview: Option<preview::Preview>,
     scroll_grab: Option<f32>,
     find_open: bool,
     find_query: String,
@@ -211,6 +212,7 @@ impl Painter
                 press_moved: false,
                 press_link: None,
                 press_image: None,
+                preview: None,
                 scroll_grab: None,
                 find_open: false,
                 find_query: String::new(),
@@ -279,6 +281,8 @@ impl Painter
     {
         self.generation = self.generation.wrapping_add(1);
         self.cached.clear();
+        self.close_preview();
+        self.press_image = None;
         self.selecting = false;
         self.hover_link = false;
         self.jobs = blocks
@@ -391,7 +395,7 @@ impl Painter
             self.report(hwnd, &error);
             return;
         }
-        self.schedule_image(hwnd);
+        if !self.preview_open() { self.schedule_image(hwnd); }
         if let Err(error) = self.paint_inner()
         {
             self.report(hwnd, &error);
@@ -525,9 +529,13 @@ impl Painter
         self.selecting = false;
         self.scroll_grab = None;
 
+        if self.preview_open()
+        {
+            return effect(self.preview_press(x, y), true, None);
+        }
         if self.outline_press(x, y, &view)
         {
-            return effect(false, true, None, None);
+            return effect(false, true, None);
         }
         if self.on_thumb_column(x, &view)
         {
@@ -546,12 +554,12 @@ impl Painter
                     self.page(1.0);
                 }
             }
-            return effect(self.scroll_grab.is_some(), true, None, None);
+            return effect(self.scroll_grab.is_some(), true, None);
         }
 
         if y >= view.view_h
         {
-            return effect(false, false, None, None);
+            return effect(false, false, None);
         }
 
         if let Some(hit) = self.hit_at(x, y, &view)
@@ -561,12 +569,12 @@ impl Painter
             self.selecting = true;
             self.press_link = hit.glyph.and_then(|caret| self.link_of(caret)).map(str::to_string);
             self.press_image = self.image_of(x, y, &view);
-            return effect(true, true, None, None);
+            return effect(true, true, None);
         }
 
         self.anchor = None;
         self.caret = None;
-        effect(false, true, None, None)
+        effect(false, true, None)
     }
 
     pub fn pointer_move(&mut self, x_px: f32, y_px: f32) -> bool
@@ -574,6 +582,7 @@ impl Painter
         let view = self.view();
         let x = px_to_dip(x_px, self.dpi);
         let y = px_to_dip(y_px, self.dpi);
+        if self.preview_open() { return self.preview_move(x, y); }
         if let Some(grab) = self.scroll_grab
         {
             self.drag_thumb(y, grab, &view);
@@ -604,7 +613,7 @@ impl Painter
             .hit_at(x, y, &view)
             .and_then(|hit| hit.glyph)
             .and_then(|caret| self.link_of(caret))
-            .is_some();
+            .is_some() || self.image_of(x, y, &view).is_some();
         previous != self.outline.hover || was != self.hover_link
     }
 
@@ -618,17 +627,21 @@ impl Painter
         {
             None
         };
-        let image = if self.selecting && !self.press_moved && link.is_none()
+        self.stop_preview_drag();
+        if self.selecting && !self.press_moved && link.is_none()
         {
-            self.press_image.clone()
+            if let Some(index) = self.press_image.take()
+            {
+                if self.jobs[index].as_ref().is_some_and(|job| job.bitmap.is_some())
+                {
+                    self.preview = Some(preview::Preview::new(index));
+                    self.hover_link = false;
+                }
+            }
         }
-        else
-        {
-            None
-        };
         self.selecting = false;
         self.scroll_grab = None;
-        effect(false, true, link, image)
+        effect(false, true, link)
     }
 
     pub fn hovering_link(&self) -> bool
@@ -754,28 +767,36 @@ impl Painter
             rt.BeginDraw();
             let background = if self.dark { rgb(24, 30, 34) } else { rgb(252, 251, 248) };
             rt.Clear(Some(&background as *const _));
-            let clip = rect(0.0, 0.0, view.width, view.view_h);
-            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if self.blocks.is_empty()
+            if self.preview_open()
             {
-                self.draw_hint(&rt, &view)?;
+                self.draw_preview(&rt, brushes)?;
             }
             else
             {
-                self.draw_blocks(&rt, brushes, &view)?;
-            }
-            rt.PopAxisAlignedClip();
-            self.draw_scrollbar(&rt, brushes, &view);
-            if self.outline.open { self.draw_outline(&rt, brushes, &view)?; }
-            if self.find_open
-            {
-                self.draw_find(&rt, brushes, &view)?;
+                let clip = rect(0.0, 0.0, view.width, view.view_h);
+                rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if self.blocks.is_empty()
+                {
+                    self.draw_hint(&rt, &view)?;
+                }
+                else
+                {
+                    self.draw_blocks(&rt, brushes, &view)?;
+                }
+                rt.PopAxisAlignedClip();
+                self.draw_scrollbar(&rt, brushes, &view);
+                if self.outline.open { self.draw_outline(&rt, brushes, &view)?; }
+                if self.find_open
+                {
+                    self.draw_find(&rt, brushes, &view)?;
+                }
             }
             if let Err(error) = rt.EndDraw(None, None)
             {
                 // 设备丢失时丢掉显存资源，下一帧重新加载。
                 if error.code().0 == D2DERR_RECREATE_TARGET.0
                 {
+                    self.close_preview();
                     self.rt = None;
                     self.brushes = None;
                     for job in self.jobs.iter_mut().flatten()
@@ -1519,7 +1540,7 @@ impl Painter
         })
     }
 
-    fn image_of(&self, x: f32, y: f32, view: &View) -> Option<PathBuf>
+    fn image_of(&self, x: f32, y: f32, view: &View) -> Option<usize>
     {
         let doc_y = y + self.scroll_y;
         let index = self.laid.partition_point(|l| l.y + l.height <= doc_y);
@@ -1535,7 +1556,7 @@ impl Painter
             return None;
         }
         let job = self.jobs.get(index)?.as_ref()?;
-        job.bitmap.as_ref().map(|_| job.path.clone())
+        job.bitmap.as_ref().map(|_| index)
     }
 
     fn ordered_carets(&self) -> Option<(Caret, Caret)>
@@ -1637,14 +1658,13 @@ impl Painter
     }
 }
 
-fn effect(capture: bool, redraw: bool, link: Option<String>, image: Option<PathBuf>) -> PointerEffect
+fn effect(capture: bool, redraw: bool, link: Option<String>) -> PointerEffect
 {
     PointerEffect
     {
         capture,
         redraw,
         link,
-        image,
     }
 }
 

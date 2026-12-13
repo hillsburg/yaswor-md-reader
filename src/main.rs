@@ -190,16 +190,14 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 {
                     let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
                     let ctrl = (wparam.0 & 0xffff) as u32 & MK_CONTROL.0 != 0;
-                    if ctrl
+                    let mut cursor = POINT { x: loword(lparam), y: hiword(lparam) };
+                    let _ = ScreenToClient(hwnd, &mut cursor);
+                    if app.painter.preview_open()
                     {
-                        app.painter.zoom(delta.signum());
+                        app.painter.preview_zoom(delta, Some((cursor.x, cursor.y)));
                     }
-                    else
-                    {
-                        let mut cursor = POINT { x: loword(lparam), y: hiword(lparam) };
-                        let _ = ScreenToClient(hwnd, &mut cursor);
-                        app.painter.wheel(cursor.x, delta);
-                    }
+                    else if ctrl { app.painter.zoom(delta.signum()); }
+                    else { app.painter.wheel(cursor.x, delta); }
                     invalidate(hwnd);
                 }
                 LRESULT(0)
@@ -234,9 +232,9 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             WM_LBUTTONUP =>
             {
-                if let Some(app) = app_mut(hwnd)
+                if let Some(effect) = app_mut(hwnd).map(|app| app.painter.pointer_up())
                 {
-                    let effect = app.painter.pointer_up();
+                    // ReleaseCapture 会同步发送 WM_CAPTURECHANGED，不能跨调用持有 App 借用。
                     let _ = ReleaseCapture();
                     if effect.redraw
                     {
@@ -244,20 +242,25 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     }
                     if let Some(link) = effect.link
                     {
-                        app.open_href(&link);
-                    }
-                    else if let Some(path) = effect.image
-                    {
-                        shell_open(hwnd, &path.to_string_lossy());
+                        if let Some(app) = app_mut(hwnd) { app.open_href(&link); }
                     }
                 }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED =>
+            {
+                if let Some(app) = app_mut(hwnd) { app.painter.stop_preview_drag(); }
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK =>
             {
                 if let Some(app) = app_mut(hwnd)
                 {
-                    app.painter.select_word_at(loword(lparam) as f32, hiword(lparam) as f32);
+                    if app.painter.preview_open()
+                    {
+                        app.painter.preview_double_click(loword(lparam), hiword(lparam));
+                    }
+                    else { app.painter.select_word_at(loword(lparam) as f32, hiword(lparam) as f32); }
                     invalidate(hwnd);
                 }
                 LRESULT(0)
@@ -321,7 +324,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     {
                         if let Some(app) = app_mut(hwnd)
                         {
-                            if app.painter.find_is_open()
+                            if !app.painter.preview_open() && app.painter.find_is_open()
                             {
                                 app.painter.find_push(ch);
                                 invalidate(hwnd);
@@ -380,7 +383,17 @@ fn show_menu(hwnd: HWND, pt: POINT)
     let Some(app) = app_mut(hwnd) else { return };
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
     let loaded = app.path.is_some();
-    let items = [
+    let items: &[(u16, &str, bool, bool)] = if app.painter.preview_open()
+    {
+        &[
+            (VK_RETURN.0, "打开原图\tEnter", true, false),
+            (VK_OEM_PLUS.0, "放大图片\t+", true, false),
+            (VK_OEM_MINUS.0, "缩小图片\t-", true, false),
+            (b'0' as u16, "适应窗口\t0", true, false),
+            (VK_ESCAPE.0, "返回正文\tEsc", true, false),
+        ]
+    }
+    else { &[
         (b'O' as u16, "打开文件…\tCtrl+O", true, false),
         (b'R' as u16, "重新加载\tCtrl+R", loaded, false),
         (0, "", true, false),
@@ -394,10 +407,10 @@ fn show_menu(hwnd: HWND, pt: POINT)
         (VK_OEM_PLUS.0, "放大\tCtrl++", true, false),
         (VK_OEM_MINUS.0, "缩小\tCtrl+-", true, false),
         (b'0' as u16, "恢复原始大小\tCtrl+0", true, false),
-    ];
+    ] };
     // 菜单会运行嵌套消息循环，先结束对 App 的借用。
     let command = unsafe {
-        for (id, label, enabled, checked) in items
+        for &(id, label, enabled, checked) in items
         {
             let mut flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
             if !enabled { flags |= MF_GRAYED; }
@@ -419,6 +432,31 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool)
     {
         return;
     };
+
+    if app.painter.preview_open() && key != VK_F8.0 && !(ctrl && key == b'O' as u16)
+    {
+        match key
+        {
+            k if k == VK_ESCAPE.0 =>
+            {
+                app.painter.close_preview();
+                unsafe { let _ = ReleaseCapture(); }
+            }
+            k if k == VK_RETURN.0 =>
+            {
+                if let Some(path) = app.painter.preview_path().map(|p| p.to_string_lossy().into_owned())
+                {
+                    shell_open(hwnd, &path);
+                }
+            }
+            k if k == VK_ADD.0 || k == VK_OEM_PLUS.0 => app.painter.preview_zoom(1.0, None),
+            k if k == VK_SUBTRACT.0 || k == VK_OEM_MINUS.0 => app.painter.preview_zoom(-1.0, None),
+            k if k == b'0' as u16 || k == VK_NUMPAD0.0 => app.painter.preview_zoom(0.0, None),
+            _ => return,
+        }
+        invalidate(hwnd);
+        return;
+    }
 
     if app.painter.find_is_open()
     {

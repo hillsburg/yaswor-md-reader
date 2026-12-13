@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![版本](https://img.shields.io/badge/版本-0.0.1-153944)
-![体积](https://img.shields.io/badge/GNU-971_KiB-087e80)
+![体积](https://img.shields.io/badge/GNU-948_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **971 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **948 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
@@ -61,8 +61,20 @@
 - 在代码围栏后标明语言（如 `rust`、`python`、`js`、`json` 或 `powershell`）可启用基础语法高亮。未标明或不识别的语言按纯文本显示。
 - 支持 UTF-8 和带 BOM 的 UTF-16 LE。普通无 BOM 文本无法按 UTF-8 解码时，会尝试 GBK。
 - 点击标题锚点可跳到对应章节。相对链接和图片路径以当前文档所在目录为准。
-- 本地图片在后台按需解码，优先加载可见区域。单张预览最多占用 8 MiB 像素数据，位图缓存预算为 64 MiB。点击预览可用系统默认程序查看原图。
+- 本地图片在后台按需解码，优先加载可见区域。单张预览最多占用 8 MiB 像素数据，位图缓存预算为 64 MiB。
 - 不自动加载网页图片或 UNC 共享路径中的图片。点击网页、邮件或本地 PDF 链接时，会调用系统默认程序。
+
+## 图片预览
+
+单击文档中的本地图片即可在窗口内查看。滚轮以鼠标位置为中心缩放，也可以按 `+` 或 `-`。放大后按住左键拖动图片。缩放百分比以初始适应窗口的大小为基准。
+
+| 操作 | 快捷键或鼠标 |
+| --- | --- |
+| 恢复适应窗口 | `0`、双击图片或单击底部缩放比例 |
+| 用系统默认程序打开原图 | `Enter` |
+| 返回正文 | `Esc`、单击图片外的留白或右下角 × |
+
+预览复用缓存位图。大图可能经过缩小处理，查看原始细节请按 `Enter`。
 
 ## 从源码构建
 
