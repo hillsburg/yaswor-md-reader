@@ -135,7 +135,8 @@ impl Builder
             Event::Text(text) => self.on_text(&text),
             Event::Code(text) => self.on_inline_code(&text),
             Event::InlineMath(text) | Event::DisplayMath(text) => self.on_inline_code(&text),
-            Event::SoftBreak | Event::HardBreak => self.on_text("\n"),
+            Event::SoftBreak => self.on_text(" "),
+            Event::HardBreak => self.on_text("\n"),
             Event::Rule => self.emit_rule(),
             Event::TaskListMarker(checked) => self.on_task(checked),
             Event::Html(raw) | Event::InlineHtml(raw) => self.on_html(&raw),
@@ -691,6 +692,14 @@ mod tests
             .expect("link");
         assert_eq!(link, "notes/a.md");
         assert!(blocks[1].text.contains("文档"));
+    }
+
+    #[test]
+    fn soft_breaks_flow_and_explicit_breaks_remain()
+    {
+        let blocks = parse("one\ntwo  \nthree<br>four\n\n    a\n    b");
+        assert_eq!(blocks[0].text, "one two\nthree\nfour");
+        assert_eq!(blocks[1].text, "a\nb");
     }
 
     #[test]

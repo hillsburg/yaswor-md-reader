@@ -194,7 +194,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 let _ = EndPaint(hwnd, &paint);
                 LRESULT(0)
             }
-            WM_MOUSEWHEEL =>
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL =>
             {
                 if let Some(app) = app_mut(hwnd)
                 {
@@ -202,12 +202,19 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     let ctrl = (wparam.0 & 0xffff) as u32 & MK_CONTROL.0 != 0;
                     let mut cursor = POINT { x: loword(lparam), y: hiword(lparam) };
                     let _ = ScreenToClient(hwnd, &mut cursor);
-                    if app.painter.preview_open()
+                    if message == WM_MOUSEHWHEEL
+                    {
+                        app.painter.pan_horizontal(cursor.x, cursor.y, delta);
+                    }
+                    else if app.painter.preview_open()
                     {
                         app.painter.preview_zoom(delta, Some((cursor.x, cursor.y)));
                     }
                     else if ctrl { app.painter.zoom(delta.signum()); }
-                    else { app.painter.wheel(cursor.x, delta); }
+                    else if !shift_down() || !app.painter.pan_horizontal(cursor.x, cursor.y, -delta)
+                    {
+                        app.painter.wheel(cursor.x, delta);
+                    }
                     invalidate(hwnd);
                 }
                 LRESULT(0)

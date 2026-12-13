@@ -102,6 +102,10 @@ struct Laid
     image_w: f32,
     image_h: f32,
     indent: f32,
+    // 同一表格的所有行共用表头的水平偏移，表头布局被回收后仍保留。
+    pan_owner: usize,
+    pan: f32,
+    overflow: f32,
     layout: Option<IDWriteTextLayout>,
     cells: Box<[CellLayout]>,
 }
@@ -1013,28 +1017,55 @@ impl Painter
                 }
                 Ok(())
             };
-            if let Some(layout) = laid.layout.as_ref()
+            let left = x;
+            let edge = right - side_padding(block);
+            let pan = self.laid[laid.pan_owner].pan;
+            let x = left - pan;
+            if laid.overflow > 0.0
             {
-                draw(layout, x, 0..block.utf16.len() as u32)?;
+                let clip = rect(left, y - 8.0, edge, y + laid.text_h + 8.0);
+                unsafe { rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED); }
             }
-            if !laid.cells.is_empty()
-            {
-                let bounds = rect(x, y - 7.0, right - side_padding(block), y + laid.text_h + 7.0);
-                unsafe
+            let result = (|| -> WinResult<()> {
+                if let Some(layout) = laid.layout.as_ref()
                 {
-                    if header { rt.FillRectangle(&bounds, &quote_bg); }
-                    rt.DrawRectangle(&bounds, &rule, 1.0, None);
+                    draw(layout, x, 0..block.utf16.len() as u32)?;
                 }
-                for (cell, area) in block.cells.iter().zip(&laid.cells)
+                if !laid.cells.is_empty()
                 {
-                    if area.left > 0.0
+                    let bounds = rect(x, y - 7.0, edge + laid.overflow - pan, y + laid.text_h + 7.0);
+                    unsafe
                     {
-                        let divider = x + area.left;
-                        unsafe { rt.DrawLine(point(divider, bounds.top), point(divider, bounds.bottom), &rule, 1.0, None); }
+                        if header { rt.FillRectangle(&bounds, &quote_bg); }
+                        rt.DrawRectangle(&bounds, &rule, 1.0, None);
                     }
-                    draw(&area.layout, x + area.left + area.inset, cell.start..cell.end)?;
+                    for (cell, area) in block.cells.iter().zip(&laid.cells)
+                    {
+                        if x + area.right < left || x + area.left > edge { continue; }
+                        if area.left > 0.0
+                        {
+                            let divider = x + area.left;
+                            unsafe { rt.DrawLine(point(divider, bounds.top), point(divider, bounds.bottom), &rule, 1.0, None); }
+                        }
+                        draw(&area.layout, x + area.left + area.inset, cell.start..cell.end)?;
+                    }
+                }
+                Ok(())
+            })();
+            if laid.overflow > 0.0
+            {
+                unsafe { rt.PopAxisAlignedClip(); }
+                if matches!(block.kind, Kind::Code | Kind::Table { last: true, .. })
+                {
+                    let width = (edge - left).max(1.0);
+                    let thumb = (width * width / (width + laid.overflow)).clamp(24.0_f32.min(width), width);
+                    let start = left + (width - thumb) * pan / laid.overflow;
+                    let bottom = y + laid.text_h + if block.kind == Kind::Code { 5.0 } else { 10.0 };
+                    fill_round(rt, &rule, rect(left, bottom, edge, bottom + 3.0), 1.5);
+                    fill_round(rt, &muted, rect(start, bottom, start + thumb, bottom + 3.0), 1.5);
                 }
             }
+            result?;
         }
         Ok(())
     }
@@ -1310,13 +1341,15 @@ impl Painter
         let col = self.view().col;
         self.layout_range = 0..0;
         self.laid.clear();
-        for block in &self.blocks
+        let mut pan_owner = 0;
+        for (index, block) in self.blocks.iter().enumerate()
         {
+            if !matches!(block.kind, Kind::Table { header: false, .. }) { pan_owner = index; }
             let pad = side_padding(block);
             let depth = block.indent.saturating_sub(1) as f32;
             let indent = pad + (depth * 22.0).min((col - 2.0 * pad - 80.0).max(0.0));
             let text_h = estimate_height(block, col - indent - pad, self.scale, self.spacious);
-            self.laid.push(Laid { indent, text_h, ..Default::default() });
+            self.laid.push(Laid { indent, text_h, pan_owner, ..Default::default() });
         }
         self.laid_col = col;
         self.position_blocks(0..self.laid.len());
@@ -1348,17 +1381,22 @@ impl Painter
             {
                 let width = (view.col - line.indent - side_padding(block)).max(1.0);
                 let format = format_for(fonts, block);
-                // 极宽表格在窄窗口中回退为可换行的制表符文本，避免单字符跨列。
-                let height = if block.cells.is_empty() || width < block.cells.len() as f32 * 32.0 * self.scale
+                let height = if block.cells.is_empty()
                 {
                     let layout = layout_block(&self.dwrite, block, format, width, self.scale, brushes)?;
-                    let height = measured_height(&layout)?;
+                    let metrics = text_metrics(&layout)?;
+                    if block.kind == Kind::Code
+                    {
+                        line.overflow = (metrics.widthIncludingTrailingWhitespace - width).max(0.0);
+                    }
                     line.layout = Some(layout);
-                    height
+                    metrics.height
                 }
                 else
                 {
-                    let (cells, height) = layout_row(&self.dwrite, block, format, width, self.scale, brushes)?;
+                    let full = width.max(block.cells.len() as f32 * 108.0 * self.scale);
+                    line.overflow = full - width;
+                    let (cells, height) = layout_row(&self.dwrite, block, format, full, self.scale, brushes)?;
                     line.cells = cells;
                     height
                 };
@@ -1552,13 +1590,32 @@ impl Painter
         self.scroll_y = new_thumb / travel * self.max_scroll();
     }
 
+    pub fn pan_horizontal(&mut self, x_px: i32, y_px: i32, delta: f32) -> bool
+    {
+        let view = self.view();
+        let x = px_to_dip(x_px as f32, self.dpi);
+        let y = px_to_dip(y_px as f32, self.dpi);
+        if self.preview_open() || view.overlay() || !(0.0..view.view_h).contains(&y)
+            || !(view.origin_x..view.origin_x + view.col).contains(&x) { return false; }
+        let index = self.laid.partition_point(|l| l.y + l.height <= y + self.scroll_y);
+        let Some(line) = self.laid.get(index) else { return false };
+        if line.overflow <= 0.0 || y + self.scroll_y < line.y { return false; }
+        let (owner, limit) = (line.pan_owner, line.overflow);
+        let pan = &mut self.laid[owner].pan;
+        *pan = (*pan + delta * 90.0 * self.scale).clamp(0.0, limit);
+        true
+    }
+
     fn hit_at(&self, x: f32, y: f32, view: &View) -> Option<Hit>
     {
         let doc_y = y + self.scroll_y;
         let index = self.laid.partition_point(|l| l.y + l.height <= doc_y)
             .min(self.laid.len().checked_sub(1)?);
         let laid = &self.laid[index];
-        let mut local_x = x - (view.origin_x + laid.indent);
+        let left = x - (view.origin_x + laid.indent);
+        let width = view.col - laid.indent - side_padding(&self.blocks[index]);
+        let visible = laid.overflow <= 0.0 || (0.0..width).contains(&left);
+        let mut local_x = left + self.laid[laid.pan_owner].pan;
         let (layout, offset) = if let Some(layout) = &laid.layout
         {
             (layout, 0)
@@ -1587,7 +1644,7 @@ impl Painter
         Some(Hit
         {
             insertion: Caret { block: index, pos: glyph.pos + advance },
-            glyph: (inside.as_bool() && y >= 0.0 && y < view.view_h).then_some(glyph),
+            glyph: (visible && inside.as_bool() && y >= 0.0 && y < view.view_h).then_some(glyph),
         })
     }
 
@@ -1669,18 +1726,25 @@ impl Painter
             return false;
         }
         let line = &self.laid[index];
-        let offset = match (pos, &line.layout)
+        let hit = match (pos, &line.layout)
         {
-            (Some(start), Some(layout)) => hit_range(layout, start, 1, 0.0, 0.0)
-                .ok().and_then(|hits| hits.first().map(|hit| hit.top + line.text_y))
-                .unwrap_or(0.0),
+            (Some(start), Some(layout)) => hit_range(layout, start, 1, 0.0, 0.0).ok(),
             (Some(start), None) => self.blocks[index].cells.iter().zip(&line.cells)
                 .find(|(cell, _)| (cell.start..cell.end).contains(&start))
-                .and_then(|(cell, area)| hit_range(&area.layout, start - cell.start, 1, 0.0, 0.0).ok())
-                .and_then(|hits| hits.first().map(|hit| hit.top + line.text_y)).unwrap_or(0.0),
-            _ => 0.0,
+                .and_then(|(cell, area)| hit_range(&area.layout, start - cell.start, 1,
+                    area.left + area.inset, 0.0).ok()),
+            _ => None,
         };
+        let hit = hit.as_ref().and_then(|hits| hits.first());
+        let offset = hit.map_or(0.0, |h| h.top + line.text_y);
         self.scroll_y = (line.y + offset - 16.0).clamp(0.0, self.max_scroll());
+        if let Some(hit) = hit.filter(|_| line.overflow > 0.0)
+        {
+            let width = self.view().col - line.indent - side_padding(&self.blocks[index]);
+            let owner = line.pan_owner;
+            let pan = (hit.left - width * 0.2).clamp(0.0, line.overflow);
+            self.laid[owner].pan = pan;
+        }
         true
     }
 
@@ -1736,7 +1800,7 @@ fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool) -> f32
     let mut rows = (block.utf16.len() as f32 / columns).ceil();
     if block.kind == Kind::Code
     {
-        rows = rows.max(block.text.lines().count() as f32);
+        rows = block.text.lines().count().max(1) as f32;
     }
     rows * size * match block.kind
     {
@@ -1784,11 +1848,11 @@ fn format_for<'a>(fonts: &'a Fonts, block: &Block) -> &'a IDWriteTextFormat
     }
 }
 
-fn measured_height(layout: &IDWriteTextLayout) -> WinResult<f32>
+fn text_metrics(layout: &IDWriteTextLayout) -> WinResult<DWRITE_TEXT_METRICS>
 {
     let mut metrics = DWRITE_TEXT_METRICS::default();
     unsafe { layout.GetMetrics(&mut metrics)?; }
-    Ok(metrics.height)
+    Ok(metrics)
 }
 
 fn layout_row(
@@ -1823,7 +1887,7 @@ fn layout_row(
             apply_runs(&layout, block, scale, brushes.map(|b| &b.link), cell.start..cell.end)?;
             layout
         };
-        height = height.max(measured_height(&layout)?);
+        height = height.max(text_metrics(&layout)?.height);
         cells.push(CellLayout { left: i as f32 * col, right: (i + 1) as f32 * col, inset, layout });
     }
     Ok((cells.into_boxed_slice(), height))
@@ -1846,7 +1910,7 @@ fn layout_block(
     {
         unsafe
         {
-            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             if let Some(brushes) = brushes
             {
                 let [keyword, string, number, comment] = &brushes.syntax;
@@ -2353,6 +2417,35 @@ mod tests
         assert_eq!(p.copy_text().as_deref(), Some("指南"));
         p.select_all();
         assert_eq!(p.copy_text().as_deref(), Some("项目\t链接\t数值\n😀\t指南\t42\n空\t\t3"));
+        Ok(())
+    }
+
+    #[test]
+    fn horizontal_pan_is_local_and_search_reveals_hidden_matches() -> WinResult<()>
+    {
+        let source = format!("\x60\x60\x60\n{}needle\n\x60\x60\x60\n\n|a|b|c|d|\n|-|-|-|-|\n|1|2|3|[link](dest)|", "x".repeat(160));
+        let mut p = long_reader(&source)?;
+        p.px_w = 320;
+        p.rebuild()?;
+        let code = &p.laid[0];
+        assert!(code.overflow > 500.0 && code.text_h < 30.0);
+        let y = (code.y + code.text_y) as i32 + 4;
+        assert!(p.pan_horizontal(120, y, 1.0));
+        assert_eq!(p.laid[0].pan, 90.0);
+        assert_eq!(p.laid[1].pan, 0.0);
+        p.find_paste("needle");
+        assert!(p.find_next());
+        assert!(p.laid[0].pan > 500.0);
+        assert_eq!(p.copy_text().as_deref(), Some("needle"));
+        let row = &p.laid[2];
+        assert_eq!(row.cells.len(), 4);
+        let y = row.y + row.text_y + 10.0;
+        assert!(p.pan_horizontal(120, y as i32, 10.0));
+        assert_eq!(p.laid[1].pan, p.laid[2].overflow);
+        let view = p.view();
+        let x = view.origin_x + view.col - 90.0;
+        let hit = p.hit_at(x, y, &view).unwrap();
+        assert_eq!(p.link_of(hit.glyph.unwrap()), Some("dest"));
         Ok(())
     }
 
