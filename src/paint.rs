@@ -29,10 +29,10 @@ use crate::util::{dip_to_px, heading_key, px_to_dip};
 
 const DOC_TOP: f32 = 30.0;
 const DOC_BOTTOM: f32 = 48.0;
-const COLUMN_MAX: f32 = 816.0;
+use crate::style::{Style, mix};
 const CODE_PAD: f32 = 16.0;
 const QUOTE_PAD: f32 = 18.0;
-const BODY_SIZE: f32 = 16.5;
+const BODY_SIZE: f32 = 17.0;
 const CODE_SIZE: f32 = 14.5;
 const HEADINGS: [f32; 6] = [30.0, 22.0, 19.0, 17.5, 16.5, 15.5];
 const GUTTER: f32 = 14.0;
@@ -49,6 +49,9 @@ pub struct PointerEffect
 
 struct Fonts
 {
+    chinese: Vec<u16>,
+    mono: Vec<u16>,
+    code_size: f32,
     body: IDWriteTextFormat,
     heading: Vec<IDWriteTextFormat>,
     code: IDWriteTextFormat,
@@ -190,7 +193,7 @@ pub struct Painter
     hover_link: bool,
     hover_point: Option<(i32, i32)>,
     paint_error_shown: bool,
-    dark: bool,
+    pub style: Style,
     outline: outline::Outline,
     pending_position: Option<crate::positions::Position>,
 }
@@ -255,7 +258,7 @@ impl Painter
                 hover_link: false,
                 hover_point: None,
                 paint_error_shown: false,
-                dark: false,
+                style: Style::default(),
                 outline: outline::Outline::default(),
                 pending_position: None,
             })
@@ -482,20 +485,35 @@ impl Painter
     }
 
     // DirectWrite 样式引用画刷，原地换色即可保留已排版的内容与阅读位置。
-    pub fn restore_style(&mut self, dark: bool, spacious: bool, zoom: u8)
+    pub fn restore_style(&mut self, style: Style, spacious: bool, zoom: u8)
     {
-        self.dark = dark;
+        self.style = style;
         self.spacious = spacious;
         self.scale = zoom as f32 / 100.0;
     }
 
     pub fn zoom_percent(&self) -> u8 { (self.scale * 100.0).round() as u8 }
 
-    pub fn toggle_theme(&mut self) -> bool
+    pub fn apply_style(&mut self, style: Style) -> WinResult<()>
     {
-        self.dark = !self.dark;
-        if let Some(brushes) = &self.brushes { brushes.recolor(self.dark); }
-        self.dark
+        let reflow = self.style.fonts != style.fonts || self.style.size != style.size
+            || self.style.width != style.width || self.style.line != style.line;
+        self.style = style;
+        if let Some(brushes) = &self.brushes { brushes.recolor(&self.style); }
+        if reflow
+        {
+            self.fonts = Some(self.make_fonts()?);
+            self.rebuild()?;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_theme(&mut self, cycle: bool) -> bool
+    {
+        let mut style = self.style.clone();
+        style.choose(if cycle { (style.theme + 1) % 4 } else { style.theme ^ 2 });
+        let _ = self.apply_style(style);
+        self.is_dark()
     }
 
     pub fn spacious(&self) -> bool { self.spacious }
@@ -923,7 +941,7 @@ impl Painter
         unsafe
         {
             rt.BeginDraw();
-            let background = if self.dark { rgb(24, 30, 34) } else { rgb(252, 251, 248) };
+            let background = color(self.style.palette()[0]);
             rt.Clear(Some(&background as *const _));
             if self.preview_open()
             {
@@ -1373,7 +1391,7 @@ impl Painter
         let layout = unsafe
         {
             self.dwrite
-                .CreateTextLayout(&utf16, &fonts.body, (view.col - hint_width).max(1.0), FIND_H)?
+                .CreateTextLayout(&utf16, &fonts.hint, (view.col - hint_width).max(1.0), FIND_H)?
         };
         unsafe
         {
@@ -1443,7 +1461,7 @@ impl Painter
                 rt.SetDpi(self.dpi, self.dpi);
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             }
-            self.brushes = Some(make_brushes(&rt, self.dark)?);
+            self.brushes = Some(make_brushes(&rt, &self.style)?);
             self.rt = Some(rt);
             self.fonts = None;
         }
@@ -1468,18 +1486,23 @@ impl Painter
 
     fn make_fonts(&self) -> WinResult<Fonts>
     {
-        let scale = self.scale;
+        let scale = self.scale * self.style.size as f32 / BODY_SIZE;
+        let [chinese, latin, mono] = &self.style.fonts;
+        let family = if self.spacious && latin == "Segoe UI" { "Georgia" } else { latin };
+        let mono = if mono == "Cascadia Mono" && !has_family(&self.dwrite, mono) { "Consolas" } else { mono };
         let heading = HEADINGS.iter()
-            .map(|size| text_format(&self.dwrite, "Segoe UI", size * scale, true, 1.36))
+            .map(|size| text_format(&self.dwrite, family, size * scale, true, 1.36))
             .collect::<WinResult<Vec<_>>>()?;
-        let family = if self.spacious { "Georgia" } else { "Segoe UI" };
-        let body = text_format(&self.dwrite, family, BODY_SIZE * scale, false, body_line(self.spacious))?;
+        let body = text_format(&self.dwrite, family, BODY_SIZE * scale, false, body_line(self.spacious, self.style.line))?;
         Ok(Fonts
         {
+            chinese: crate::util::wide_null(chinese),
+            mono: crate::util::wide_null(mono),
+            code_size: CODE_SIZE * scale,
             body,
             heading,
-            code: text_format(&self.dwrite, "Consolas", CODE_SIZE * scale, false, 1.65)?,
-            caption: text_format(&self.dwrite, "Microsoft YaHei UI", 12.5 * scale, false, 1.65)?,
+            code: text_format(&self.dwrite, mono, CODE_SIZE * scale, false, 1.65)?,
+            caption: text_format(&self.dwrite, "Microsoft YaHei UI", 12.5 * self.scale, false, 1.65)?,
             hint: text_format(&self.dwrite, "Segoe UI", 15.0, false, 1.65)?,
         })
     }
@@ -1523,7 +1546,7 @@ impl Painter
             let pad = side_padding(block);
             let depth = block.indent.saturating_sub(1) as f32;
             let indent = pad + (depth * 22.0).min((col - 2.0 * pad - 80.0).max(0.0));
-            let text_h = estimate_height(block, col - indent - pad, self.scale, self.spacious);
+            let text_h = estimate_height(block, col - indent - pad, self.scale, self.spacious, &self.style);
             self.laid.push(Laid { indent, text_h, pan_owner, ..Default::default() });
         }
         self.laid_col = col;
@@ -1558,7 +1581,7 @@ impl Painter
                 let format = format_for(fonts, block);
                 let height = if block.cells.is_empty()
                 {
-                    let layout = layout_block(&self.dwrite, block, format, width, self.scale, brushes)?;
+                    let layout = layout_block(&self.dwrite, block, format, width, fonts, brushes)?;
                     let metrics = text_metrics(&layout)?;
                     if block.kind == Kind::Code
                     {
@@ -1571,7 +1594,7 @@ impl Painter
                 {
                     let full = width.max(block.cells.len() as f32 * 108.0 * self.scale);
                     line.overflow = full - width;
-                    let (cells, height) = layout_row(&self.dwrite, block, format, full, self.scale, brushes)?;
+                    let (cells, height) = layout_row(&self.dwrite, block, format, full, fonts, brushes)?;
                     line.cells = cells;
                     height
                 };
@@ -1717,7 +1740,7 @@ impl Painter
         let reserved = if width >= 720.0 { panel } else { 0.0 };
         let available = width - reserved;
         let margin = (available * 0.055).clamp(GUTTER + 2.0, 56.0);
-        let col = (available - 2.0 * margin).clamp(1.0, if self.spacious { 680.0 } else { COLUMN_MAX });
+        let col = (available - 2.0 * margin).clamp(1.0, self.style.width as f32 * if self.spacious { 0.87 } else { 1.0 });
         let origin_x = reserved + (available - col) * 0.5;
         View
         {
@@ -1995,9 +2018,9 @@ fn classify_image(base: Option<&Path>, block: &Block) -> Option<ImageJob>
 }
 
 // 首屏以外先按平均字宽估算行数。代码块额外计入显式换行。
-fn body_line(spacious: bool) -> f32 { if spacious { 1.95 } else { 1.65 } }
+fn body_line(spacious: bool, line: u8) -> f32 { line as f32 / 10.0 + if spacious { 0.25 } else { 0.0 } }
 
-fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool) -> f32
+fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool, style: &Style) -> f32
 {
     if block.text.is_empty() { return 0.0; }
     let size = match block.kind
@@ -2005,7 +2028,7 @@ fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool) -> f32
         Kind::Heading(level) => HEADINGS[(level as usize - 1).min(5)],
         Kind::Code => CODE_SIZE,
         _ => BODY_SIZE,
-    } * scale;
+    } * scale * style.size as f32 / BODY_SIZE;
     let columns = (width.max(40.0) / (size * 0.65)).max(1.0);
     let mut rows = (block.utf16_len as f32 / columns).ceil();
     if block.kind == Kind::Code
@@ -2016,7 +2039,7 @@ fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool) -> f32
     {
         Kind::Heading(_) => 1.36,
         Kind::Code => 1.65,
-        _ => body_line(spacious),
+        _ => body_line(spacious, style.line),
     }
 }
 
@@ -2065,12 +2088,41 @@ fn text_metrics(layout: &IDWriteTextLayout) -> WinResult<DWRITE_TEXT_METRICS>
     Ok(metrics)
 }
 
+fn has_family(factory: &IDWriteFactory, name: &str) -> bool
+{
+    unsafe {
+        let mut collection = None;
+        let mut index = 0;
+        let mut exists = BOOL(0);
+        let name = crate::util::wide_null(name);
+        factory.GetSystemFontCollection(&mut collection, false).is_ok()
+            && collection.is_some_and(|c| c.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut exists).is_ok())
+            && exists.as_bool()
+    }
+}
+
+fn apply_chinese(layout: &IDWriteTextLayout, text: &[u16], fonts: &Fonts) -> WinResult<()>
+{
+    let cjk = |u: &u16| matches!(*u, 0x3000..=0x303f | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xff60);
+    let mut offset = 0;
+    for part in text.chunk_by(|a, b| cjk(a) == cjk(b))
+    {
+        if cjk(&part[0])
+        {
+            let range = DWRITE_TEXT_RANGE { startPosition: offset, length: part.len() as u32 };
+            unsafe { layout.SetFontFamilyName(PCWSTR(fonts.chinese.as_ptr()), range)?; }
+        }
+        offset += part.len() as u32;
+    }
+    Ok(())
+}
+
 fn layout_row(
     factory: &IDWriteFactory,
     block: &Block,
     format: &IDWriteTextFormat,
     width: f32,
-    scale: f32,
+    fonts: &Fonts,
     brushes: Option<&Brushes>,
 ) -> WinResult<(Box<[CellLayout]>, f32)>
 {
@@ -2085,6 +2137,7 @@ fn layout_row(
         let text = &utf16[cell.start as usize..cell.end as usize];
         let layout = unsafe {
             let layout = factory.CreateTextLayout(text, format, (col - inset * 2.0).max(1.0), 100_000.0)?;
+            apply_chinese(&layout, text, fonts)?;
             layout.SetTextAlignment(match cell.align {
                 Alignment::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
                 Alignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2095,7 +2148,7 @@ fn layout_row(
                 layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_TEXT_RANGE { startPosition: 0, length: cell.end - cell.start })?;
             }
-            apply_runs(&layout, block, scale, brushes.map(|b| &b.link), cell.start..cell.end)?;
+            apply_runs(&layout, block, fonts, brushes.map(|b| &b.link), cell.start..cell.end)?;
             layout
         };
         height = height.max(text_metrics(&layout)?.height);
@@ -2109,13 +2162,16 @@ fn layout_block(
     block: &Block,
     format: &IDWriteTextFormat,
     width: f32,
-    scale: f32,
+    fonts: &Fonts,
     brushes: Option<&Brushes>,
 ) -> WinResult<IDWriteTextLayout>
 {
     let layout = unsafe
     {
-        factory.CreateTextLayout(&block.utf16(), format, width, 100_000.0)?
+        let text = block.utf16();
+        let layout = factory.CreateTextLayout(&text, format, width, 100_000.0)?;
+        if block.kind != Kind::Code { apply_chinese(&layout, &text, fonts)?; }
+        layout
     };
     if matches!(block.kind, Kind::Code)
     {
@@ -2134,7 +2190,7 @@ fn layout_block(
     }
     unsafe
     {
-        apply_runs(&layout, block, scale, brushes.map(|b| &b.link), 0..block.utf16_len)?;
+        apply_runs(&layout, block, fonts, brushes.map(|b| &b.link), 0..block.utf16_len)?;
     }
     Ok(layout)
 }
@@ -2142,7 +2198,7 @@ fn layout_block(
 unsafe fn apply_runs(
     layout: &IDWriteTextLayout,
     block: &Block,
-    scale: f32,
+    fonts: &Fonts,
     link_brush: Option<&ID2D1SolidColorBrush>,
     span: std::ops::Range<u32>,
 ) -> WinResult<()>
@@ -2173,8 +2229,8 @@ unsafe fn apply_runs(
         }
         if run.code && !matches!(block.kind, Kind::Code)
         {
-            layout.SetFontFamilyName(w!("Consolas"), range)?;
-            layout.SetFontSize(CODE_SIZE * scale, range)?;
+            layout.SetFontFamilyName(PCWSTR(fonts.mono.as_ptr()), range)?;
+            layout.SetFontSize(fonts.code_size, range)?;
         }
         let marker = block.kind == Kind::List && run.start == 0;
         if run.link.is_some() || marker
@@ -2186,7 +2242,7 @@ unsafe fn apply_runs(
                 if let Ok(extended) = layout.cast::<IDWriteTextLayout1>()
                 {
                     let space = DWRITE_TEXT_RANGE { startPosition: run.length - 1, length: 1 };
-                    extended.SetCharacterSpacing(0.0, 6.0 * scale, 0.0, space)?;
+                    extended.SetCharacterSpacing(0.0, 6.0 * fonts.code_size / CODE_SIZE, 0.0, space)?;
                 }
             }
             if run.link.is_some() { layout.SetUnderline(true, range)?; }
@@ -2303,34 +2359,33 @@ fn text_format(
 
 impl Brushes
 {
-    fn recolor(&self, dark: bool)
+    fn recolor(&self, style: &Style)
     {
-        let set = |brush: &ID2D1SolidColorBrush, day: u32, night: u32| {
-            let c = if dark { night } else { day };
-            unsafe { brush.SetColor(&rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)); }
-        };
-        set(&self.text,      0x2b353a, 0xdee7e8);
-        set(&self.heading,   0x0e2d37, 0xf1f6f5);
-        set(&self.muted,     0x576b6f, 0xa3b9bd);
-        set(&self.code_bg,   0xeff2f2, 0x242f37);
-        set(&self.inline_bg, 0xe7eeed, 0x2b393e);
-        set(&self.quote_bg,  0xe8f5f0, 0x1d3435);
-        set(&self.quote,     0x129586, 0x52cbbb);
-        set(&self.link,      0x006f6c, 0x74e2d1);
-        set(&self.caution,   0xc03848, 0xff8491);
-        set(&self.matched,   0xffe49b, 0x655026);
-        set(&self.select,    0x9dded3, 0x295b65);
-        set(&self.rule,      0xd2dfdc, 0x485e64);
-        set(&self.thumb,     0xa1b5b4, 0x81979c);
-        set(&self.find_bg,   0xf5f8f6, 0x202a2e);
-        set(&self.syntax[0], 0x794197, 0xd7adff);
-        set(&self.syntax[1], 0x006959, 0x84e1b7);
-        set(&self.syntax[2], 0xa14421, 0xffb487);
-        set(&self.syntax[3], 0x586e76, 0xa0b4c2);
+        let [bg, text, accent] = style.palette();
+        let dark = style.dark();
+        let set = |brush: &ID2D1SolidColorBrush, c| unsafe { brush.SetColor(&color(c)) };
+        set(&self.text, text);
+        set(&self.heading, mix(text, if dark { 0xffffff } else { 0 }, 14));
+        set(&self.muted, mix(bg, text, 75));
+        set(&self.code_bg, mix(bg, text, 5));
+        set(&self.inline_bg, mix(bg, text, 9));
+        set(&self.quote_bg, mix(bg, accent, 7));
+        set(&self.quote, mix(text, accent, 74));
+        set(&self.link, accent);
+        set(&self.caution, if dark { 0xff8491 } else { 0xc03848 });
+        set(&self.matched, mix(bg, 0xf6bb31, 38));
+        set(&self.select, mix(bg, accent, 32));
+        set(&self.rule, mix(bg, text, 18));
+        set(&self.thumb, mix(bg, text, 43));
+        set(&self.find_bg, mix(bg, text, 3));
+        set(&self.syntax[0], accent);
+        set(&self.syntax[1], mix(text, if dark { 0x84e1b7 } else { 0x006959 }, 75));
+        set(&self.syntax[2], if dark { 0xffb487 } else { 0xa14421 });
+        set(&self.syntax[3], mix(bg, text, 74));
     }
 }
 
-fn make_brushes(rt: &ID2D1HwndRenderTarget, dark: bool) -> WinResult<Brushes>
+fn make_brushes(rt: &ID2D1HwndRenderTarget, style: &Style) -> WinResult<Brushes>
 {
     let brush = || unsafe { rt.CreateSolidColorBrush(&rgb(0, 0, 0), None) };
     let brushes = Brushes
@@ -2341,7 +2396,7 @@ fn make_brushes(rt: &ID2D1HwndRenderTarget, dark: bool) -> WinResult<Brushes>
         rule: brush()?, thumb: brush()?, find_bg: brush()?,
         syntax: [brush()?, brush()?, brush()?, brush()?],
     };
-    brushes.recolor(dark);
+    brushes.recolor(style);
     Ok(brushes)
 }
 
@@ -2349,6 +2404,8 @@ fn as_brush(brush: &ID2D1SolidColorBrush) -> WinResult<ID2D1Brush>
 {
     brush.cast()
 }
+
+fn color(c: u32) -> D2D1_COLOR_F { rgb((c >> 16) as u8, (c >> 8) as u8, c as u8) }
 
 fn rgb(red: u8, green: u8, blue: u8) -> D2D1_COLOR_F
 {
@@ -2487,6 +2544,32 @@ mod tests
         p.resume((20, 0.3, false));
         p.reload(parse(&format!("# New\n\n{source}")), None);
         assert_eq!(p.bookmark().0, 21);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_type_and_palettes_preserve_the_reading_position() -> WinResult<()>
+    {
+        let mut p = long_reader(&"示例 😀 ABC\n\n".repeat(120))?;
+        p.resume((30, 0.25, false));
+        let mut s = p.style.clone();
+        s.choose(1);
+        s.colors[1][0] = 0xfffedd;
+        s.fonts = ["SimSun", "Georgia", "Consolas"].map(String::from);
+        s.size = 21;
+        s.line = 20;
+        s.width = 560;
+        p.apply_style(s.clone())?;
+        assert_eq!(p.bookmark().0, 30);
+        assert_eq!(p.view().col, 560.0);
+        assert!(p.laid[30].text_h >= 41.0);
+        assert!(p.toggle_theme(false));
+        assert_eq!(p.style.theme, 3);
+        assert!(!p.toggle_theme(true));
+        assert_eq!(p.style.theme, 0);
+        p.toggle_theme(true);
+        assert_eq!(p.style, s);
+        assert_eq!(p.bookmark().0, 30);
         Ok(())
     }
 
@@ -2681,7 +2764,7 @@ mod tests
         assert!(p.find_next());
         assert_eq!(p.copy_text().as_deref(), Some("指南"));
         let pos = p.scroll_y;
-        assert!(p.toggle_theme());
+        assert!(p.toggle_theme(false));
         assert_eq!(p.scroll_y, pos);
         assert_eq!(p.copy_text().as_deref(), Some("指南"));
         p.select_all();
@@ -2768,7 +2851,7 @@ mod tests
             {
                 p.set_scale(scale)?;
                 let view = p.view();
-                assert!(view.col <= COLUMN_MAX);
+                assert!(view.col <= p.style.width as f32);
                 assert!((view.origin_x * 2.0 + view.col - view.width).abs() < 0.01);
                 for (line, block) in p.laid.iter().zip(&p.blocks)
                 {

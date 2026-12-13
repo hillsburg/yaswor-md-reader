@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.2-153944)
-![Size](https://img.shields.io/badge/GNU-978_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-1008_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **978 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **1008 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
@@ -53,9 +53,11 @@ The reader is read-only. When you save a local file in another editor, the reade
 | Zoom (85%–180%) | Hold `Ctrl` and scroll, or use `Ctrl + Plus` / `Ctrl + Minus` |
 | Reset zoom | `Ctrl + 0` |
 | Toggle the document outline | `F6` or `Esc` to close |
-| Toggle spacious layout | `F7` narrows the text column, increases line spacing and uses Georgia for Latin body text |
+| Toggle spacious layout | `F7` narrows the text column, increases line spacing and switches the default Segoe UI body font to Georgia |
 | Toggle full screen | `F11` restores the previous window and outline when you exit |
-| Toggle light and dark modes | `F8` saves the choice when you close the window |
+| Toggle light and dark | `F8` switches between Porcelain and Graphite or Paper and Midnight |
+| Cycle themes | `Shift + F8` cycles through Porcelain, Paper, Graphite and Midnight |
+| Customize appearance | `F9` opens settings, `Enter` confirms and `Esc` cancels |
 | Select text | Drag to select, double-click a word, or press `Ctrl + A` to select all |
 | Copy selected text | `Ctrl + C` |
 | Copy an entire code block | Click **复制** at the top right of the block |
@@ -66,7 +68,17 @@ Zoom also works with the numeric keypad plus and minus keys. Reset document zoom
 
 ## Reading preferences
 
-On first launch, the reader uses the Windows app theme. Closing the window saves the theme, document zoom, spacious layout, window position, size and maximized state in `%LOCALAPPDATA%\YasworMdReader\preferences.bin`. Closing in full screen saves the previous window state. To reset these preferences, close all windows and delete the file.
+The reader initially follows the Windows app theme, using Porcelain in light mode and Graphite in dark mode. Pressing `F8` or `Shift + F8` switches to manual selection. Right-click and choose **阅读主题 → 跟随系统** to follow Windows again.
+
+Press `F9` to customize appearance. Move the dialog aside to preview the document. Choose **确定** to save or **取消** to undo this session’s edits.
+
+- Click a swatch to change the background, text or accent color using the Windows color picker. Each theme has its own colors. Table borders, quotes and code backgrounds adapt automatically. **还原此配色** resets only the current palette.
+- Pick installed fonts for Chinese, Latin and code. All themes share fonts, base size (14–24 DIP), line spacing (1.3–2.2) and maximum column width (480–1200 DIP). Spacious mode further narrows the column and increases line spacing. Document zoom is independent of base size.
+- **全部恢复默认** resets palettes and typography and restores automatic theme switching. Existing light and dark preferences migrate to Porcelain and Graphite respectively.
+
+![Appearance settings](assets/appearance.png)
+
+Closing the window saves the theme, document zoom, spacious layout, window position, size and maximized state in `%LOCALAPPDATA%\YasworMdReader\preferences.bin`. Closing in full screen saves the previous window state. To reset these preferences, close all windows and delete the file.
 
 Press `Enter` to highlight the current match in the selection color and other matches in yellow. Hover over a link to see its destination at the bottom of the window. Right-click to copy the link as written in Markdown. A thin line shows reading progress. Drag the vertical scrollbar to see the current section and percentage.
 

@@ -11,6 +11,8 @@ mod image_decode;
 mod paint;
 mod positions;
 mod preferences;
+mod style;
+mod appearance;
 mod util;
 mod watch;
 
@@ -105,7 +107,7 @@ fn run() -> windows::core::Result<()>
 
         let prefs = preferences::Preferences::load();
         let mut painter = Painter::new()?;
-        painter.restore_style(prefs.dark, prefs.spacious, prefs.zoom);
+        painter.restore_style(prefs.style.clone(), prefs.spacious, prefs.zoom);
         let app = Box::new(App
         {
             hwnd: HWND::default(),
@@ -142,7 +144,7 @@ fn run() -> windows::core::Result<()>
                 live.open_path(Path::new(&path));
             }
         }
-        preferences::title_theme(hwnd, prefs.dark);
+        preferences::title_theme(hwnd, prefs.style.dark());
         prefs.show(hwnd);
         let mut message = MSG::default();
         loop
@@ -172,6 +174,19 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 if let Some(app) = app_mut(hwnd)
                 {
                     app.hwnd = hwnd;
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_SETTINGCHANGE =>
+            {
+                if let Some(app) = app_mut(hwnd)
+                {
+                    if app.painter.style.follow
+                    {
+                        let mut style = app.painter.style.clone();
+                        style.choose(4);
+                        appearance::apply(hwnd, style);
+                    }
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
@@ -404,7 +419,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             WM_KEYDOWN =>
             {
                 // 切换阅读模式时忽略长按重复消息。
-                if ![VK_F6.0, VK_F7.0, VK_F8.0, VK_F11.0, VK_BROWSER_BACK.0, VK_BROWSER_FORWARD.0].contains(&(wparam.0 as u16)) || lparam.0 & (1 << 30) == 0
+                if ![VK_F6.0, VK_F7.0, VK_F8.0, VK_F9.0, VK_F11.0, VK_BROWSER_BACK.0, VK_BROWSER_FORWARD.0].contains(&(wparam.0 as u16)) || lparam.0 & (1 << 30) == 0
                 {
                     on_key(hwnd, wparam.0 as u16, control_down());
                 }
@@ -587,7 +602,8 @@ fn show_menu(hwnd: HWND, pt: POINT, mouse: bool)
         (VK_F6.0, "文档目录\tF6", loaded || app.painter.outline_open(), app.painter.outline_open()),
         (VK_F7.0, "舒展排版\tF7", true, app.painter.spacious()),
         (VK_F11.0, "全屏阅读\tF11", true, app.fullscreen.is_some()),
-        (VK_F8.0, "深色模式\tF8", true, app.painter.is_dark()),
+        (VK_F8.0, "阅读主题", true, false),
+        (VK_F9.0, "字体与配色…\tF9", true, false),
         (0, "", true, false),
         (VK_OEM_PLUS.0, "放大\tCtrl++", true, false),
         (VK_OEM_MINUS.0, "缩小\tCtrl+-", true, false),
@@ -598,6 +614,7 @@ fn show_menu(hwnd: HWND, pt: POINT, mouse: bool)
     let command = unsafe {
         for &(id, label, enabled, checked) in items
         {
+            if id == VK_F8.0 && appearance::menu(menu, &app.painter.style) { continue; }
             if id == b'R' as u16 && !recent.is_empty() { append_recent(menu, &recent); }
             if id == b'C' as u16 && link.is_some()
             {
@@ -614,7 +631,16 @@ fn show_menu(hwnd: HWND, pt: POINT, mouse: bool)
         let _ = DestroyMenu(menu);
         id
     };
-    if command as usize == COPY_LINK
+    if (800..=804).contains(&command)
+    {
+        if let Some(app) = app_mut(hwnd)
+        {
+            let mut style = app.painter.style.clone();
+            style.choose((command - 800) as usize);
+            appearance::apply(hwnd, style);
+        }
+    }
+    else if command as usize == COPY_LINK
     {
         if let Some(link) = link
         {
@@ -728,9 +754,14 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool)
             invalidate(hwnd);
             return;
         }
+        value if value == VK_F9.0 =>
+        {
+            appearance::show(hwnd);
+            return;
+        }
         value if value == VK_F8.0 =>
         {
-            preferences::title_theme(hwnd, app.painter.toggle_theme());
+            preferences::title_theme(hwnd, app.painter.toggle_theme(shift_down()));
             invalidate(hwnd);
             return;
         }

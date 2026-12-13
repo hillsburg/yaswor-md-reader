@@ -28,3 +28,37 @@ BEGIN
         VALUE "Translation", 0x0409, 1200
     END
 END
+
+// Reading preferences. Captions are set by the dialog procedure.
+101 DIALOGEX 0, 0, 276, 258
+STYLE 0x80C808C0
+CAPTION "Yaswor"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "", 30, 14, 15, 60, 12
+    COMBOBOX 10, 80, 12, 182, 110, 0x50210003
+    LTEXT "", 31, 14, 40, 78, 12
+    LTEXT "", 32, 100, 40, 78, 12
+    LTEXT "", 33, 186, 40, 76, 12
+    CONTROL "", 11, "Button", 0x5001000B, 14, 53, 76, 19
+    CONTROL "", 12, "Button", 0x5001000B, 100, 53, 76, 19
+    CONTROL "", 13, "Button", 0x5001000B, 186, 53, 76, 19
+    LTEXT "", 34, 14, 82, 154, 13
+    PUSHBUTTON "", 14, 184, 78, 78, 18
+    CONTROL "", -1, "Static", 0x50000010, 14, 103, 248, 1
+    LTEXT "", 35, 14, 115, 62, 13
+    COMBOBOX 15, 80, 112, 182, 140, 0x50210003
+    LTEXT "", 36, 14, 138, 62, 13
+    COMBOBOX 16, 80, 135, 182, 140, 0x50210003
+    LTEXT "", 37, 14, 161, 62, 13
+    COMBOBOX 17, 80, 158, 182, 140, 0x50210003
+    LTEXT "", 38, 14, 183, 75, 12
+    LTEXT "", 39, 100, 183, 75, 12
+    LTEXT "", 40, 186, 183, 76, 12
+    COMBOBOX 18, 14, 196, 76, 112, 0x50210003
+    COMBOBOX 19, 100, 196, 76, 112, 0x50210003
+    COMBOBOX 20, 186, 196, 76, 112, 0x50210003
+    PUSHBUTTON "", 21, 14, 226, 82, 20
+    DEFPUSHBUTTON "", 1, 132, 226, 62, 20
+    PUSHBUTTON "", 2, 200, 226, 62, 20
+END

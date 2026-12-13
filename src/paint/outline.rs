@@ -24,7 +24,7 @@ impl Painter
 {
     pub fn outline_open(&self) -> bool { self.outline.open }
     pub fn has_headings(&self) -> bool { !self.outline.headings.is_empty() }
-    pub fn is_dark(&self) -> bool { self.dark }
+    pub fn is_dark(&self) -> bool { self.style.dark() }
     pub fn has_selection(&self) -> bool { self.ordered_carets().is_some_and(|(a,b)| a != b) }
 
     pub(super) fn active_heading(&self) -> Option<usize>
