@@ -177,6 +177,21 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
+            // 自绘菜单由窗口处理“最近打开”的数字助记键。
+            WM_MENUCHAR if (49..=56).contains(&(wparam.0 & 0xffff)) =>
+            {
+                let index = (wparam.0 & 0xffff) - 49;
+                if GetMenuItemID(HMENU(lparam.0 as _), index as i32) == (RECENT_ID + index) as u32
+                {
+                    return LRESULT(((MNC_EXECUTE << 16) as usize | index) as isize);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_DRAWITEM | WM_MEASUREITEM if wparam.0 == 0 && lparam.0 != 0 =>
+            {
+                if appearance::menu_message(hwnd, message, lparam) { LRESULT(1) }
+                else { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
             WM_SETTINGCHANGE =>
             {
                 if let Some(app) = app_mut(hwnd)
@@ -626,9 +641,11 @@ fn show_menu(hwnd: HWND, pt: POINT, mouse: bool)
             let text = wide_null(label);
             let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(text.as_ptr()));
         }
+        let brush = appearance::theme_menu(menu, &app.painter.style);
         let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             pt.x, pt.y, None, hwnd, None).0;
         let _ = DestroyMenu(menu);
+        if let Some(bg) = brush { let _ = DeleteObject(bg.into()); }
         id
     };
     if (800..=804).contains(&command)

@@ -76,6 +76,8 @@ Press `F9` to customize appearance. Move the dialog aside to preview the documen
 - Pick installed fonts for Chinese, Latin and code. All themes share fonts, base size (14–24 DIP), line spacing (1.3–2.2) and maximum column width (480–1200 DIP). Spacious mode further narrows the column and increases line spacing. Document zoom is independent of base size.
 - **全部恢复默认** resets palettes and typography and restores automatic theme switching. Existing light and dark preferences migrate to Porcelain and Graphite respectively.
 
+The settings window and context menu adapt to light and dark reading backgrounds. Heading and paragraph spacing scales with font size. A small visual gap separates Chinese characters from adjacent Latin letters and digits. Search and copy use the original text.
+
 ![Appearance settings](assets/appearance.png)
 
 Closing the window saves the theme, document zoom, spacious layout, window position, size and maximized state in `%LOCALAPPDATA%\YasworMdReader\preferences.bin`. Closing in full screen saves the previous window state. To reset these preferences, close all windows and delete the file.

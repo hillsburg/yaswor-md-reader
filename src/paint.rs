@@ -34,7 +34,7 @@ const CODE_PAD: f32 = 16.0;
 const QUOTE_PAD: f32 = 18.0;
 const BODY_SIZE: f32 = 17.0;
 const CODE_SIZE: f32 = 14.5;
-const HEADINGS: [f32; 6] = [30.0, 22.0, 19.0, 17.5, 16.5, 15.5];
+const HEADINGS: [f32; 6] = [31.0, 24.0, 20.5, 18.5, 17.0, 16.0];
 const GUTTER: f32 = 14.0;
 const FIND_H: f32 = 42.0;
 
@@ -1108,7 +1108,7 @@ impl Painter
             }
             if block.kind == Kind::Heading(1) && !block.quoted
             {
-                let y = top + laid.text_y + laid.text_h + 8.0;
+                let y = top + laid.text_y + laid.text_h + 8.0 * (self.scale * self.style.size as f32 / BODY_SIZE).clamp(0.75, 2.0);
                 unsafe { rt.DrawLine(point(x, y), point(right, y), &rule, 1.0, None) };
                 fill_round(rt, &quote, rect(x, y - 1.5, (x + 38.0).min(right), y + 1.5), 1.5);
             }
@@ -1346,7 +1346,7 @@ impl Painter
         {
             return;
         };
-        let Ok(brush) = as_brush(&brushes.thumb) else
+        let Ok(brush) = as_brush(if self.scroll_grab.is_some() { &brushes.link } else { &brushes.thumb }) else
         {
             return;
         };
@@ -1371,6 +1371,7 @@ impl Painter
         let text = as_brush(&brushes.text)?;
         let muted = as_brush(&brushes.muted)?;
         let rule = as_brush(&brushes.rule)?;
+        let accent = as_brush(&brushes.link)?;
         let bar = rect(0.0, view.view_h, view.width, view.view_h + FIND_H);
         unsafe
         {
@@ -1403,6 +1404,7 @@ impl Painter
             {
                 layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             }
+            layout.SetDrawingEffect(&accent, DWRITE_TEXT_RANGE { startPosition: 0, length: 2 })?;
             rt.DrawTextLayout(point(view.origin_x, view.view_h), &layout, &text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if !show_hint { return Ok(()); }
@@ -1646,8 +1648,9 @@ impl Painter
         for index in range
         {
             let block = &self.blocks[index];
-            let (mut pad_top, pad_bottom) = spacing(block.kind);
-            if index == 0 { pad_top = 0.0; }
+            let previous = index.checked_sub(1).map(|i| self.blocks[i].kind);
+            let scale = self.scale * self.style.size as f32 / BODY_SIZE;
+            let (pad_top, pad_bottom) = spacing(block.kind, previous, scale);
             let inner = match block.kind
             {
                 Kind::Code => 12.0,
@@ -2051,19 +2054,28 @@ fn side_padding(block: &Block) -> f32
     else { 0.0 }
 }
 
-fn spacing(kind: Kind) -> (f32, f32)
+fn spacing(kind: Kind, previous: Option<Kind>, scale: f32) -> (f32, f32)
 {
-    match kind
+    let (top, bottom) = match kind
     {
-        Kind::Heading(1) => (22.0, 24.0),
-        Kind::Heading(_) => (16.0, 9.0),
+        Kind::Heading(1) => (26.0, 24.0),
+        Kind::Heading(2) => (21.0, 9.0),
+        Kind::Heading(3) => (16.0, 6.0),
+        Kind::Heading(_) => (12.0, 4.0),
         Kind::Code => (5.0, 15.0),
         Kind::Rule => (12.0, 12.0),
         Kind::Image => (8.0, 12.0),
         Kind::Table { header, last } => (if header { 6.0 } else { 0.0 }, if last { 14.0 } else { 0.0 }),
         Kind::List => (2.0, 4.0),
-        Kind::Paragraph => (2.0, 12.0),
-    }
+        Kind::Paragraph => (2.0, 11.0),
+    };
+    let factor = scale.clamp(0.75, 2.0);
+    let top = match previous {
+        None => 0.0,
+        Some(Kind::Heading(_)) if matches!(kind, Kind::Heading(_)) => 4.0,
+        _ => top,
+    };
+    (top * factor, bottom * factor)
 }
 
 fn format_for<'a>(fonts: &'a Fonts, block: &Block) -> &'a IDWriteTextFormat
@@ -2103,7 +2115,10 @@ fn has_family(factory: &IDWriteFactory, name: &str) -> bool
 
 fn apply_chinese(layout: &IDWriteTextLayout, text: &[u16], fonts: &Fonts) -> WinResult<()>
 {
-    let cjk = |u: &u16| matches!(*u, 0x3000..=0x303f | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xff60);
+    let cjk = |u: &u16| matches!(*u, 0x2014 | 0x2018..=0x201d | 0x2026 | 0x3000..=0x303f | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xff60);
+    let han = |u: u16| matches!(u, 0x3400..=0x9fff | 0xf900..=0xfaff);
+    let latin = |u: u16| u < 128 && (u as u8).is_ascii_alphanumeric();
+    let mut spacing = None;
     let mut offset = 0;
     for part in text.chunk_by(|a, b| cjk(a) == cjk(b))
     {
@@ -2111,6 +2126,27 @@ fn apply_chinese(layout: &IDWriteTextLayout, text: &[u16], fonts: &Fonts) -> Win
         {
             let range = DWRITE_TEXT_RANGE { startPosition: offset, length: part.len() as u32 };
             unsafe { layout.SetFontFamilyName(PCWSTR(fonts.chinese.as_ptr()), range)?; }
+            // 只在汉字一侧增加字距，保留源文本和 UTF-16 命中位置。
+            let end = offset as usize + part.len();
+            let before = offset > 0 && han(part[0]) && latin(text[offset as usize - 1]);
+            let after = end < text.len() && han(text[end - 1]) && latin(text[end]);
+            if before || after
+            {
+                let ext = spacing.get_or_insert_with(|| layout.cast::<IDWriteTextLayout1>().ok());
+                if let Some(ext) = ext
+                {
+                    let gap = unsafe { fonts.body.GetFontSize() } * 0.125;
+                    for (pos, left, right) in [
+                        (offset, before, after && part.len() == 1),
+                        (end as u32 - 1, false, after && part.len() > 1),
+                    ]
+                    {
+                        if !left && !right { continue; }
+                        let at = DWRITE_TEXT_RANGE { startPosition: pos, length: 1 };
+                        unsafe { ext.SetCharacterSpacing(if left { gap } else { 0.0 }, if right { gap } else { 0.0 }, 0.0, at)?; }
+                    }
+                }
+            }
         }
         offset += part.len() as u32;
     }
@@ -2377,7 +2413,7 @@ impl Brushes
         set(&self.select, mix(bg, accent, 32));
         set(&self.rule, mix(bg, text, 18));
         set(&self.thumb, mix(bg, text, 43));
-        set(&self.find_bg, mix(bg, text, 3));
+        set(&self.find_bg, mix(bg, accent, if dark { 10 } else { 5 }));
         set(&self.syntax[0], accent);
         set(&self.syntax[1], mix(text, if dark { 0x84e1b7 } else { 0x006959 }, 75));
         set(&self.syntax[2], if dark { 0xffb487 } else { 0xa14421 });
@@ -2484,6 +2520,36 @@ mod tests
         p.fonts = Some(p.make_fonts()?);
         p.set_document(parse(source), None);
         Ok(p)
+    }
+
+    #[test]
+    fn heading_spacing_scales_without_stacking_two_section_gaps()
+    {
+        use Kind::{Heading, Paragraph};
+        assert_eq!(spacing(Heading(1), None, 1.0).0, 0.0);
+        let section = spacing(Heading(2), Some(Paragraph), 1.0);
+        assert!(section.0 > spacing(Heading(3), Some(Paragraph), 1.0).0);
+        assert!(section.0 > spacing(Heading(2), Some(Heading(1)), 1.0).0);
+        assert_eq!(spacing(Paragraph, Some(Paragraph), 1.5).1, 16.5);
+    }
+
+    #[test]
+    fn mixed_spacing_keeps_original_text_and_skips_punctuation() -> WinResult<()>
+    {
+        let source = "A中2，文 B";
+        let mut p = long_reader(source)?;
+        let fonts = p.fonts.as_ref().unwrap();
+        let layout = layout_block(&p.dwrite, &p.blocks[0], &fonts.body, 500.0, fonts, None)?;
+        let ext = layout.cast::<IDWriteTextLayout1>()?;
+        for pos in 0..7
+        {
+            let (mut left, mut right, mut minimum) = (0.0, 0.0, 0.0);
+            unsafe { ext.GetCharacterSpacing(pos, &mut left, &mut right, &mut minimum, None)?; }
+            assert_eq!((left > 0.0, right > 0.0), (pos == 1, pos == 1));
+        }
+        p.select_all();
+        assert_eq!(p.copy_text().as_deref(), Some(source));
+        Ok(())
     }
 
     #[test]
