@@ -27,7 +27,7 @@ impl Painter
     pub fn is_dark(&self) -> bool { self.dark }
     pub fn has_selection(&self) -> bool { self.ordered_carets().is_some_and(|(a,b)| a != b) }
 
-    fn active_heading(&self) -> Option<usize>
+    pub(super) fn active_heading(&self) -> Option<usize>
     {
         let top = self.scroll_y + DOC_TOP + 2.0;
         self.outline.headings.partition_point(|&i| self.laid.get(i).is_some_and(|l| l.y <= top))

@@ -10,6 +10,7 @@ mod history;
 mod image_decode;
 mod paint;
 mod positions;
+mod preferences;
 mod util;
 mod watch;
 
@@ -102,10 +103,13 @@ fn run() -> windows::core::Result<()>
             return Err(windows::core::Error::from_win32());
         }
 
+        let prefs = preferences::Preferences::load();
+        let mut painter = Painter::new()?;
+        painter.restore_style(prefs.dark, prefs.spacious, prefs.zoom);
         let app = Box::new(App
         {
             hwnd: HWND::default(),
-            painter: Painter::new()?,
+            painter,
             path: None,
             watch: watch::Watch::default(),
             recent: Vec::new(),
@@ -138,7 +142,8 @@ fn run() -> windows::core::Result<()>
                 live.open_path(Path::new(&path));
             }
         }
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        preferences::title_theme(hwnd, prefs.dark);
+        prefs.show(hwnd);
         let mut message = MSG::default();
         loop
         {
@@ -262,8 +267,17 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 }
                 LRESULT(0)
             }
+            0x02A3 => // WM_MOUSELEAVE
+            {
+                if let Some(app) = app_mut(hwnd) { app.painter.pointer_leave(); }
+                invalidate(hwnd);
+                LRESULT(0)
+            }
             WM_MOUSEMOVE =>
             {
+                let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
+                let _ = TrackMouseEvent(&mut track);
                 if let Some(app) = app_mut(hwnd)
                 {
                     if app.painter.pointer_move(loword(lparam) as f32, hiword(lparam) as f32)
@@ -363,7 +377,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                         return DefWindowProcW(hwnd, message, wparam, lparam);
                     }
                 }
-                show_menu(hwnd, pt);
+                show_menu(hwnd, pt, lparam.0 != -1);
                 LRESULT(0)
             }
             WM_SYSKEYDOWN if lparam.0 & (1 << 29) != 0
@@ -453,6 +467,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let app = Box::from_raw(raw);
                     app.save_position();
+                    preferences::save(&app);
                 }
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -536,10 +551,17 @@ fn append_recent(menu: HMENU, recent: &[PathBuf])
     }
 }
 
-fn show_menu(hwnd: HWND, pt: POINT)
+fn show_menu(hwnd: HWND, pt: POINT, mouse: bool)
 {
     let Some(app) = app_mut(hwnd) else { return };
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
+    const COPY_LINK: usize = 900;
+    let mut local = pt;
+    let link = if mouse && unsafe { ScreenToClient(hwnd, &mut local) }.as_bool()
+    {
+        app.painter.link_at(local.x, local.y).map(str::to_owned)
+    }
+    else { None };
     let loaded = app.path.is_some();
     let items: &[(u16, &str, bool, bool)] = if app.painter.preview_open()
     {
@@ -577,6 +599,10 @@ fn show_menu(hwnd: HWND, pt: POINT)
         for &(id, label, enabled, checked) in items
         {
             if id == b'R' as u16 && !recent.is_empty() { append_recent(menu, &recent); }
+            if id == b'C' as u16 && link.is_some()
+            {
+                let _ = AppendMenuW(menu, MF_STRING, COPY_LINK, w!("复制链接地址"));
+            }
             let mut flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
             if !enabled { flags |= MF_GRAYED; }
             if checked { flags |= MF_CHECKED; }
@@ -588,7 +614,14 @@ fn show_menu(hwnd: HWND, pt: POINT)
         let _ = DestroyMenu(menu);
         id
     };
-    if command as usize >= RECENT_ID
+    if command as usize == COPY_LINK
+    {
+        if let Some(link) = link
+        {
+            if copy_text(hwnd, &link).is_err() { alert(hwnd, "无法复制，请稍后重试。"); }
+        }
+    }
+    else if command as usize >= RECENT_ID
     {
         if let Some(path) = recent.get(command as usize - RECENT_ID)
         {
@@ -697,13 +730,7 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool)
         }
         value if value == VK_F8.0 =>
         {
-            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-            let dark = i32::from(app.painter.toggle_theme());
-            unsafe
-            {
-                let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    std::ptr::from_ref(&dark).cast(), std::mem::size_of_val(&dark) as u32);
-            }
+            preferences::title_theme(hwnd, app.painter.toggle_theme());
             invalidate(hwnd);
             return;
         }
@@ -976,19 +1003,25 @@ impl App
 fn read_text(path: &Path) -> Result<String, String>
 {
     let bytes = std::fs::read(path).map_err(|error| format!("打不开文件：{error}"))?;
+    decode_text(bytes)
+}
+
+fn decode_text(bytes: Vec<u8>) -> Result<String, String>
+{
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
     {
         let mut text = String::from_utf8(bytes).map_err(|_| "UTF-8 内容无法解码".to_string())?;
         text.drain(..3);
         return Ok(text);
     }
-    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() % 2 == 0
+    if bytes.starts_with(&[0xFF, 0xFE])
     {
+        if !bytes.len().is_multiple_of(2) { return Err("UTF-16 LE 文件不完整".into()); }
         let units = bytes[2..]
             .as_chunks::<2>().0.iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect::<Vec<_>>();
-        return Ok(String::from_utf16_lossy(&units));
+        return String::from_utf16(&units).map_err(|_| "UTF-16 LE 内容无法解码".to_string());
     }
     match String::from_utf8(bytes)
     {
@@ -1287,6 +1320,14 @@ pub(crate) fn alert(hwnd: HWND, text: &str)
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn stability_incomplete_utf16_save_is_not_gbk()
+    {
+        assert!(decode_text(vec![0xff, 0xfe, 0x41]).is_err());
+        assert!(decode_text(vec![0xff, 0xfe, 0x00, 0xd8]).is_err());
+        assert_eq!(decode_text(vec![0xff, 0xfe, 0x41, 0]).unwrap(), "A");
+    }
 
     #[test]
     fn sample_files_decode_and_search_consistently()

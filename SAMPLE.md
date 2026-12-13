@@ -137,6 +137,23 @@ stations.forEach(name => console.log(name));
 - [项目主页](https://github.com/hillsburg/yaswor-md-reader) 和 [撰写测试邮件](mailto:reader@example.invalid) 会调用系统默认程序。无需发送邮件。
 - [打开港口记录 PDF](samples/harbor.pdf) 应调用默认 PDF 阅读器，显示单页 Harbor log。
 
+## 提示块和阅读偏好
+
+> [!NOTE]
+> 查找“海风”并按 Enter，检查当前匹配和其他匹配的颜色。
+
+> [!TIP]
+> 鼠标移到[交班清单](#交班清单)上，检查底部地址，再右键复制链接。
+
+> [!IMPORTANT]
+> 拖动右侧滑块，检查章名和百分比。底部进度线应随之移动。
+
+> [!WARNING]
+> 切换主题、排版和缩放后关闭窗口，再次打开检查偏好是否恢复。
+
+> [!CAUTION]
+> 海风增强时，请在交班前确认观测记录完整。
+
 ## 交班清单
 
 | 检查 | 操作与预期 |

@@ -3,7 +3,7 @@
 //! 阅读器只需要标题、段落、列表、代码、引用、分隔线和图片。
 //! 表格每行一个块，制表符分隔单元格，便于复制到电子表格。
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// 一块在窗口里单独排版的内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub struct Block
 {
     pub kind: Kind,
     pub quoted: bool,
+    pub alert: Option<BlockQuoteKind>,
     pub indent: u8,
     pub lang: String,
     pub text: String,
@@ -70,6 +71,7 @@ pub fn parse(markdown: &str) -> Vec<Block>
 {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_GFM);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_FOOTNOTES);
@@ -87,7 +89,7 @@ struct Builder
 {
     blocks: Vec<Block>,
     lists: Vec<ListFrame>,
-    quote_depth: u32,
+    quotes: Vec<Option<BlockQuoteKind>>,
     in_cell: bool,
     in_image: bool,
     alignment: Vec<Alignment>,
@@ -175,9 +177,23 @@ impl Builder
             {
                 self.flush_pending_paragraph();
             }
-            Tag::BlockQuote(_) =>
+            Tag::BlockQuote(kind) =>
             {
-                self.quote_depth += 1;
+                self.flush_pending_paragraph();
+                self.quotes.push(kind);
+                if let Some(alert) = kind
+                {
+                    self.set_bold(true);
+                    self.append(match alert {
+                        BlockQuoteKind::Note => "Note",
+                        BlockQuoteKind::Tip => "Tip",
+                        BlockQuoteKind::Important => "Important",
+                        BlockQuoteKind::Warning => "Warning",
+                        BlockQuoteKind::Caution => "Caution",
+                    });
+                    self.set_bold(false);
+                    self.append("\n");
+                }
             }
             Tag::CodeBlock(kind) =>
             {
@@ -254,7 +270,8 @@ impl Builder
             TagEnd::CodeBlock => self.emit(Kind::Code),
             TagEnd::BlockQuote(_) =>
             {
-                self.quote_depth = self.quote_depth.saturating_sub(1);
+                self.flush_pending_paragraph();
+                self.quotes.pop();
             }
             TagEnd::List(_) =>
             {
@@ -561,12 +578,13 @@ impl Builder
         let dest = std::mem::take(&mut self.image_dest);
         let alt = std::mem::take(&mut self.image_alt);
         let indent = self.lists.iter().filter(|frame| frame.in_item).count() as u8;
-        let quoted = self.quote_depth > 0;
+        let quoted = !self.quotes.is_empty();
         self.blocks.push(Block
         {
             kind: Kind::Image,
             cells: Box::default(),
             quoted,
+            alert: self.quotes.last().copied().flatten(),
             indent,
             lang: String::new(),
             utf16_len: utf16_len(&alt),
@@ -593,7 +611,8 @@ impl Builder
         self.blocks.push(Block
         {
             kind: Kind::Rule,
-            quoted: self.quote_depth > 0,
+            quoted: !self.quotes.is_empty(),
+            alert: self.quotes.last().copied().flatten(),
             indent,
             lang: String::new(),
             text: String::new(),
@@ -611,7 +630,8 @@ impl Builder
         Block
         {
             kind,
-            quoted: self.quote_depth > 0,
+            quoted: !self.quotes.is_empty(),
+            alert: self.quotes.last().copied().flatten(),
             indent,
             lang,
             text,
@@ -678,6 +698,16 @@ fn heading_number(level: HeadingLevel) -> u8
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn github_alerts_end_with_their_quote()
+    {
+        let blocks = parse("> [!WARNING]\n> **Check** the file.\n>\n> Second.\n\n> Plain.\n\nEnd.");
+        assert_eq!(blocks[0].text, "Warning\nCheck the file.");
+        assert_eq!(blocks[1].alert, Some(BlockQuoteKind::Warning));
+        assert!(blocks[2].quoted && blocks[2].alert.is_none());
+        assert!(!blocks[3].quoted);
+    }
 
     #[test]
     fn heading_paragraph_and_link()

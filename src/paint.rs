@@ -6,6 +6,8 @@
 mod outline;
 mod preview;
 mod search;
+#[cfg(test)]
+mod stability;
 
 use std::path::{Path, PathBuf};
 
@@ -65,6 +67,8 @@ struct Brushes
     quote: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
     select: ID2D1SolidColorBrush,
+    matched: ID2D1SolidColorBrush,
+    caution: ID2D1SolidColorBrush,
     rule: ID2D1SolidColorBrush,
     thumb: ID2D1SolidColorBrush,
     find_bg: ID2D1SolidColorBrush,
@@ -184,6 +188,7 @@ pub struct Painter
     copied: Option<usize>,
     press_code: Option<usize>,
     hover_link: bool,
+    hover_point: Option<(i32, i32)>,
     paint_error_shown: bool,
     dark: bool,
     outline: outline::Outline,
@@ -248,6 +253,7 @@ impl Painter
                 copied: None,
                 press_code: None,
                 hover_link: false,
+                hover_point: None,
                 paint_error_shown: false,
                 dark: false,
                 outline: outline::Outline::default(),
@@ -318,6 +324,7 @@ impl Painter
         self.press_code = None;
         self.selecting = false;
         self.hover_link = false;
+        self.hover_point = None;
         self.jobs = blocks
             .iter()
             .map(|block| classify_image(base, block).map(Box::new))
@@ -329,6 +336,13 @@ impl Painter
         self.outline.scroll = 0.0;
         self.blocks = blocks;
         self.laid.clear();
+        // 相近大小的文档复用存储，大文件切到小文件时归还多余容量。
+        let count = self.blocks.len();
+        if self.laid.capacity() > count.saturating_mul(4).max(1024)
+        {
+            self.laid = Vec::new();
+        }
+        self.laid.reserve_exact(count);
         self.layout_range = 0..0;
         self.total_h = 0.0;
         self.anchor = None;
@@ -468,6 +482,15 @@ impl Painter
     }
 
     // DirectWrite 样式引用画刷，原地换色即可保留已排版的内容与阅读位置。
+    pub fn restore_style(&mut self, dark: bool, spacious: bool, zoom: u8)
+    {
+        self.dark = dark;
+        self.spacious = spacious;
+        self.scale = zoom as f32 / 100.0;
+    }
+
+    pub fn zoom_percent(&self) -> u8 { (self.scale * 100.0).round() as u8 }
+
     pub fn toggle_theme(&mut self) -> bool
     {
         self.dark = !self.dark;
@@ -746,6 +769,7 @@ impl Painter
             return true;
         }
         let was = self.hover_link;
+        let moved = self.hover_point.replace((x_px as i32, y_px as i32)) != Some((x_px as i32, y_px as i32));
         let previous = self.outline.hover;
         self.outline.hover = self.outline_hit(x, y, &view);
         if x < view.panel || view.overlay()
@@ -759,7 +783,7 @@ impl Painter
             .and_then(|caret| self.link_of(caret))
             .is_some() || self.image_of(x, y, &view).is_some() || self.code_at(x, y, &view).is_some()
             || self.open_hit(x, y, &view) || self.pan_hit(x, y, &view).is_some();
-        previous != self.outline.hover || was != self.hover_link
+        previous != self.outline.hover || was != self.hover_link || (moved && self.hover_link)
     }
 
     pub fn pointer_up(&mut self) -> PointerEffect
@@ -789,6 +813,21 @@ impl Painter
         self.pan_grab = None;
         self.open_pressed = false;
         effect(false, true, link)
+    }
+
+    pub fn pointer_leave(&mut self)
+    {
+        self.hover_link = false;
+        self.hover_point = None;
+        self.outline.hover = None;
+    }
+
+    pub fn link_at(&self, x: i32, y: i32) -> Option<&str>
+    {
+        let view = self.view();
+        let (x, y) = (px_to_dip(x as f32, self.dpi), px_to_dip(y as f32, self.dpi));
+        if self.preview_open() || view.overlay() || x < view.panel { return None; }
+        self.link_of(self.hit_at(x, y, &view)?.glyph?)
     }
 
     pub fn hovering_link(&self) -> bool
@@ -904,6 +943,7 @@ impl Painter
                 }
                 rt.PopAxisAlignedClip();
                 self.draw_scrollbar(&rt, brushes, &view);
+                self.draw_status(&rt, brushes, &view)?;
                 if self.outline.open { self.draw_outline(&rt, brushes, &view)?; }
                 if self.find_open
                 {
@@ -990,6 +1030,7 @@ impl Painter
         let code_bg = as_brush(&brushes.code_bg)?;
         let quote = as_brush(&brushes.quote)?;
         let select = as_brush(&brushes.select)?;
+        let matched = as_brush(&brushes.matched)?;
         let rule = as_brush(&brushes.rule)?;
         let muted = as_brush(&brushes.muted)?;
         let accent = as_brush(&brushes.link)?;
@@ -1014,6 +1055,13 @@ impl Painter
                 let left = self.copy_left(view);
                 if !block.text.is_empty() && left >= x
                 {
+                    if self.hover_point.is_some_and(|(px, py)| {
+                        self.code_at(px_to_dip(px as f32, self.dpi), px_to_dip(py as f32, self.dpi), view) == Some(index)
+                    })
+                    {
+                        fill_round(rt, &select, rect(left - 4.0, content_top, left + 42.0 * self.scale,
+                            content_top + 22.0 * self.scale), 4.0);
+                    }
                     let label = if self.copied == Some(index) { "已复制" } else { "复制" };
                     self.draw_label(rt, &accent, label, left, content_top, 42.0 * self.scale)?;
                 }
@@ -1030,7 +1078,15 @@ impl Painter
                     top + laid.text_y + laid.text_h + inset);
                 if !is_code { fill_round(rt, &quote_bg, panel, 6.0); }
                 let bar = rect(panel.left, panel.top, panel.left + 3.0, panel.bottom);
-                fill_round(rt, &quote, bar, 1.5);
+                use pulldown_cmark::BlockQuoteKind::*;
+                let stripe = match block.alert {
+                    Some(Note) => &accent,
+                    Some(Tip) | None => &quote,
+                    Some(Important) => &as_brush(&brushes.syntax[0])?,
+                    Some(Warning) => &as_brush(&brushes.syntax[2])?,
+                    Some(Caution) => &as_brush(&brushes.caution)?,
+                };
+                fill_round(rt, stripe, bar, 1.5);
             }
             if block.kind == Kind::Heading(1) && !block.quoted
             {
@@ -1069,9 +1125,22 @@ impl Painter
             let y = top + laid.text_y;
             let header = matches!(block.kind, Kind::Table { header: true, .. });
             let ink = if header || matches!(block.kind, Kind::Heading(_)) { &heading } else { &text_brush };
+            let ranges = self.search.as_ref().map(|s| s.ranges(index, &block.text)).unwrap_or_default();
+            let current = self.search.as_ref().and_then(|s| s.current_in(index));
             let draw = |layout: &IDWriteTextLayout, left: f32, span: std::ops::Range<u32>| -> WinResult<()> {
                 let origin = point(left, y);
                 self.draw_inline_code(rt, &inline_bg, layout, block, origin, span.clone())?;
+                let first = ranges.partition_point(|&(_, to)| to <= span.start);
+                for (n, &(from, to)) in ranges[first..].iter().enumerate()
+                {
+                    if from >= span.end { break; }
+                    let highlight = if current == Some(first + n) { &select } else { &matched };
+                    let start = from.max(span.start);
+                    for hit in hit_range(layout, start - span.start, to.min(span.end) - start, origin.X, origin.Y)?
+                    {
+                        unsafe { rt.FillRectangle(&rect(hit.left, hit.top, hit.left + hit.width, hit.top + hit.height), highlight); }
+                    }
+                }
                 self.draw_selection(rt, &select, layout, index, origin, span)?;
                 unsafe {
                     rt.DrawTextLayout(origin, layout, ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
@@ -1205,6 +1274,50 @@ impl Painter
         {
             let box_rect = rect(hit.left, hit.top, hit.left + hit.width, hit.top + hit.height);
             unsafe { rt.FillRectangle(&box_rect, brush) };
+        }
+        Ok(())
+    }
+
+    fn draw_status(&self, rt: &ID2D1HwndRenderTarget, b: &Brushes, view: &View) -> WinResult<()>
+    {
+        let max = self.max_scroll();
+        let progress = if max > 0.0 { (self.scroll_y / max).clamp(0.0, 1.0) } else { 0.0 };
+        if progress > 0.0
+        {
+            let left = view.panel;
+            let bar = rect(left, view.view_h - 2.0, left + (view.width - left) * progress, view.view_h);
+            unsafe { rt.FillRectangle(&bar, &b.quote); }
+        }
+        let dragging = self.scroll_grab.is_some();
+        let text = if dragging
+        {
+            let heading = self.active_heading().map(|row| self.blocks[self.outline.headings[row]].text.as_str())
+                .unwrap_or("");
+            format!("{:.0}%   {}", progress * 100.0, heading.chars().take(48).collect::<String>())
+        }
+        else if let Some(link) = self.hover_point.and_then(|(x, y)| self.link_at(x, y))
+        {
+            link.chars().take(512).collect()
+        }
+        else { return Ok(()); };
+        let Some(fonts) = &self.fonts else { return Ok(()) };
+        let width = (view.width - view.panel - 48.0).clamp(1.0, 640.0);
+        let utf16: Vec<_> = text.encode_utf16().collect();
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(&utf16, &fonts.hint, width, 30.0)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+            let sign = self.dwrite.CreateEllipsisTrimmingSign(&fonts.hint)?;
+            layout.SetTrimming(&trim, &sign)?;
+            let w = text_metrics(&layout)?.width.min(width) + 18.0;
+            let x = if dragging { view.width - w - 22.0 } else { view.panel + 8.0 };
+            let y = if dragging {
+                self.thumb(view).map_or(0.0, |(y, h)| y + h * 0.5 - 15.0)
+            } else { view.view_h - 40.0 };
+            let y = y.clamp(0.0, (view.view_h - 32.0).max(0.0));
+            fill_round(rt, &as_brush(&b.inline_bg)?, rect(x, y, x + w, y + 30.0), 5.0);
+            rt.DrawTextLayout(point(x + 9.0, y), &layout, &b.heading, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         Ok(())
     }
@@ -2204,6 +2317,8 @@ impl Brushes
         set(&self.quote_bg,  0xe8f5f0, 0x1d3435);
         set(&self.quote,     0x129586, 0x52cbbb);
         set(&self.link,      0x006f6c, 0x74e2d1);
+        set(&self.caution,   0xc03848, 0xff8491);
+        set(&self.matched,   0xffe49b, 0x655026);
         set(&self.select,    0x9dded3, 0x295b65);
         set(&self.rule,      0xd2dfdc, 0x485e64);
         set(&self.thumb,     0xa1b5b4, 0x81979c);
@@ -2222,7 +2337,7 @@ fn make_brushes(rt: &ID2D1HwndRenderTarget, dark: bool) -> WinResult<Brushes>
     {
         text: brush()?, heading: brush()?, muted: brush()?,
         code_bg: brush()?, inline_bg: brush()?, quote_bg: brush()?,
-        quote: brush()?, link: brush()?, select: brush()?,
+        quote: brush()?, link: brush()?, select: brush()?, matched: brush()?, caution: brush()?,
         rule: brush()?, thumb: brush()?, find_bg: brush()?,
         syntax: [brush()?, brush()?, brush()?, brush()?],
     };

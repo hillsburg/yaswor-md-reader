@@ -3,13 +3,13 @@
 [简体中文](README.md) · **English**
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
-![Version](https://img.shields.io/badge/version-0.0.1-153944)
-![Size](https://img.shields.io/badge/GNU-966_KiB-087e80)
+![Version](https://img.shields.io/badge/version-0.0.2-153944)
+![Size](https://img.shields.io/badge/GNU-978_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **966 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **978 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
@@ -55,7 +55,7 @@ The reader is read-only. When you save a local file in another editor, the reade
 | Toggle the document outline | `F6` or `Esc` to close |
 | Toggle spacious layout | `F7` narrows the text column, increases line spacing and uses Georgia for Latin body text |
 | Toggle full screen | `F11` restores the previous window and outline when you exit |
-| Toggle light and dark modes | `F8` for the current window |
+| Toggle light and dark modes | `F8` saves the choice when you close the window |
 | Select text | Drag to select, double-click a word, or press `Ctrl + A` to select all |
 | Copy selected text | `Ctrl + C` |
 | Copy an entire code block | Click **复制** at the top right of the block |
@@ -63,6 +63,12 @@ The reader is read-only. When you save a local file in another editor, the reade
 | Close the window | `Alt + F4` |
 
 Zoom also works with the numeric keypad plus and minus keys. Reset document zoom with `Ctrl + 0` on the main keyboard. See [image preview shortcuts](#image-preview).
+
+## Reading preferences
+
+On first launch, the reader uses the Windows app theme. Closing the window saves the theme, document zoom, spacious layout, window position, size and maximized state in `%LOCALAPPDATA%\YasworMdReader\preferences.bin`. Closing in full screen saves the previous window state. To reset these preferences, close all windows and delete the file.
+
+Press `Enter` to highlight the current match in the selection color and other matches in yellow. Hover over a link to see its destination at the bottom of the window. Right-click to copy the link as written in Markdown. A thin line shows reading progress. Drag the vertical scrollbar to see the current section and percentage.
 
 ## Navigation and reading position
 
@@ -81,6 +87,7 @@ The reader keeps up to 64 reading positions in `%LOCALAPPDATA%\YasworMdReader\po
 The reader parses the full document when you open it and lays out only the text on and near the screen. The scrollbar may adjust slightly as you scroll and measured paragraph heights replace estimates. Search and heading links can take you directly to sections you haven't visited yet.
 
 - The reader supports headings, blockquotes, lists, task lists, bold, italics, strikethrough, inline code, and code blocks. Click **复制** in the top right of a code block to copy the entire snippet with indentation intact.
+- GitHub-style alerts support `NOTE`, `TIP`, `IMPORTANT`, `WARNING` and `CAUTION`.
 - Tables support header rows, column alignment, and wrapping within cells. Copying preserves tabs between columns for pasting into spreadsheets. Wide tables keep their grid and column alignment.
 - Code blocks preserve line breaks. Hover over a long code line or wide table and use `Shift + mouse wheel` or scroll horizontally on a touchpad. You can also drag the bar below the content. Search scrolls matching text into view.
 - A single newline within a paragraph becomes a space. Use two trailing spaces or `<br>` for a hard line break.
@@ -121,6 +128,18 @@ cargo build --release --locked
 ```
 
 Yaswor MD Reader uses [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) to parse Markdown, Win32 for the window, DirectWrite for text layout, Direct2D for rendering, and Windows Imaging Component for image decoding. It runs without a browser engine or WebView.
+
+## Stability tests
+
+Run the following command on Windows for the full stability suite. The release packaging script also runs these checks.
+
+```powershell
+cargo test --release --locked stability -- --include-ignored --test-threads=1
+```
+
+Regular tests cover malformed Markdown, truncated UTF-16 LE and layout memory after switching to a smaller document. The stress tests generate a 32 MiB document in memory, jump to 100 positions, check the cache with 256 image references in a hidden window and switch documents during decoding for 50 cycles. They use a repository image and intentionally missing local paths.
+
+Opening an incomplete or invalid UTF-16 LE file with a BOM reports an error. Automatic reload keeps the current text until the file is valid again.
 
 ## Performance checks
 

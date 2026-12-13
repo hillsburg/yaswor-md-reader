@@ -3,13 +3,13 @@
 **简体中文** · [English](README.en.md) · [快捷键速查](#阅读操作) · [图片预览快捷键](#图片预览)
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
-![版本](https://img.shields.io/badge/版本-0.0.1-153944)
-![体积](https://img.shields.io/badge/GNU-966_KiB-087e80)
+![版本](https://img.shields.io/badge/版本-0.0.2-153944)
+![体积](https://img.shields.io/badge/GNU-978_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **966 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **978 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
@@ -53,7 +53,7 @@
 | 打开或收起文档目录 | `F6`，按 `Esc` 收起 |
 | 切换舒展排版 | `F7` 缩窄正文栏、增大行距，英文正文使用 Georgia 字体 |
 | 全屏阅读 | `F11` 进入或退出，退出时恢复原窗口和目录状态 |
-| 切换浅色与深色模式 | `F8`，在当前窗口内生效 |
+| 切换浅色与深色模式 | `F8`，正常关闭窗口后记住选择 |
 | 选择文字 | 拖动选择，双击选词，`Ctrl + A` 全选 |
 | 复制选中文字 | `Ctrl + C` |
 | 复制整段代码 | 点击代码块右上角的“复制” |
@@ -61,6 +61,12 @@
 | 关闭阅读器窗口 | `Alt + F4` |
 
 缩放也可使用数字小键盘的加减键。正文缩放复位使用主键盘的 `Ctrl + 0`。图片预览有[单独的快捷键](#图片预览)。
+
+## 阅读偏好
+
+首次启动时跟随 Windows 的应用主题。正常关闭窗口时，阅读器会将主题、正文缩放、舒展排版、窗口位置、尺寸和最大化状态保存到 `%LOCALAPPDATA%\YasworMdReader\preferences.bin`。全屏时关闭会保存进入全屏前的窗口状态。关闭所有窗口后删除此文件可重置偏好。
+
+按 `Enter` 查找后，当前匹配使用选区颜色，其余匹配以黄色标出。鼠标悬停在链接上时，窗口底部显示目标，右键可复制 Markdown 中的链接地址。底部细线显示阅读进度，拖动右侧滚动条可查看当前章节和百分比。
 
 ## 目录与阅读位置
 
@@ -79,6 +85,7 @@
 打开长文档时，阅读器先解析全文，只对当前屏幕和附近的段落进行精确排版。向下滚动时，滚动条会随段落实测高度略作调整。全文查找和标题跳转可直接进入尚未浏览的章节。
 
 - 支持标题、引用、列表、任务列表、粗体、斜体、删除线、行内代码和代码块。点击代码块右上角的“复制”即可复制整段代码，保留缩进。
+- 支持 GitHub 风格的 `NOTE`、`TIP`、`IMPORTANT`、`WARNING` 和 `CAUTION` 提示块。
 - 表格支持表头、列对齐和单元格自动换行。复制时列间用制表符分隔，可直接粘贴到电子表格。宽表格仍保留网格和列对齐。
 - 长代码行保留原始换行。将指针放在代码块或宽表格上，用 `Shift + 滚轮` 或触控板横向滚动。也可以拖动底部细条。查找时会自动滚到匹配项。
 - 普通段落内的单个换行按空格处理。需要强制换行时，在行尾添加两个空格或使用 `<br>`。
@@ -119,6 +126,18 @@ cargo build --release --locked
 ```
 
 项目用 [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) 解析 Markdown，通过 Win32 创建窗口，使用 DirectWrite 排版、Direct2D 绘制，图片解码交给 Windows Imaging Component。运行时无需浏览器内核或 WebView。
+
+## 稳定性测试
+
+在 Windows 上运行下列命令，可执行完整的稳定性专项测试。发布打包脚本也会运行这些检查。
+
+```powershell
+cargo test --release --locked stability -- --include-ignored --test-threads=1
+```
+
+普通测试覆盖异常 Markdown、截断的 UTF-16 LE 和大文档切换后的排版内存释放。专项测试还会在内存中生成 32 MiB 文档并跳转 100 次，在隐藏窗口中用 256 个图片引用检查缓存，模拟 50 轮图片解码期间切换文档。测试使用仓库内的图片和故意缺失的本地路径。
+
+如果带 BOM 的 UTF-16 LE 文件不完整或编码无效，手动打开时会提示错误。自动刷新时保留当前内容，等文件恢复正常后再更新。
 
 ## 性能复测
 

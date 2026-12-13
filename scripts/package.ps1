@@ -11,6 +11,7 @@ try {
         throw "Expected tag v$($app.version), got $Tag"
     }
     cargo test --locked
+    cargo test --release --locked stability -- --ignored --test-threads=1
     cargo build --release --locked
     $build = $metadata.target_directory
     if ($env:CARGO_BUILD_TARGET) { $build = Join-Path $build $env:CARGO_BUILD_TARGET }
@@ -29,6 +30,10 @@ try {
     New-Item -ItemType Directory -Force $out | Out-Null
     $name = "yaswor-md-reader-$Tag-windows-x64.exe"
     Copy-Item $exe.FullName (Join-Path $out $name)
+    $notes = "releases/$Tag.md"
+    if (Test-Path -LiteralPath $notes) {
+        Copy-Item -LiteralPath $notes -Destination (Join-Path $out 'RELEASE.md')
+    }
     $notices = foreach ($pkg in ($metadata.packages | Sort-Object name,version)) {
         $files = Get-ChildItem (Split-Path $pkg.manifest_path) -File |
             Where-Object Name -Match '^LICENSE(-MIT|-WHATWG|-UNICODE)?$'

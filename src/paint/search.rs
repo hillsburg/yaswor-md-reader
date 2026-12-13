@@ -30,6 +30,38 @@ impl Search
         else { format!("    {} / {}", self.current, self.total()) }
     }
 
+    // 仅扫描正在绘制的块，按字符递增映射小写字节偏移，避免每个命中从头扫描。
+    pub(super) fn ranges(&self, index: usize, text: &str) -> Vec<(u32, u32)>
+    {
+        if self.counts[index] == self.counts[index + 1] { return Vec::new(); }
+        let lower = text.to_lowercase();
+        let mut matches = lower.match_indices(&self.needle).peekable();
+        let mut ranges = Vec::new();
+        let (mut byte, mut units, mut first) = (0, 0, None);
+        for ch in text.chars()
+        {
+            byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            let next = units + ch.len_utf16() as u32;
+            while let Some(&(start, _)) = matches.peek()
+            {
+                if start >= byte { break; }
+                let from = *first.get_or_insert(units);
+                if start + self.needle.len() > byte { break; }
+                ranges.push((from, next));
+                first = None;
+                matches.next();
+            }
+            if matches.peek().is_none() { break; }
+            units = next;
+        }
+        ranges
+    }
+
+    pub(super) fn current_in(&self, index: usize) -> Option<usize>
+    {
+        self.current.checked_sub(self.counts[index] + 1)
+    }
+
     fn locate(&mut self, blocks: &[Block], origin: Caret, previous: bool) -> Option<(usize, u32, u32)>
     {
         let total = self.total();
@@ -146,6 +178,7 @@ mod tests
         ]
         {
             let mut search = Search::build(&blocks, query.into());
+            assert!(search.ranges(0, &blocks[0].text).contains(&(expected.1, expected.2)));
             assert_eq!(search.locate(&blocks, Caret { block: 0, pos }, false), Some(expected));
         }
     }
