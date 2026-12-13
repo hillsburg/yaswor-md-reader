@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![版本](https://img.shields.io/badge/版本-0.0.2-153944)
-![体积](https://img.shields.io/badge/GNU-1008_KiB-087e80)
+![体积](https://img.shields.io/badge/GNU-1023_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **1008 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **1023 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
@@ -80,6 +80,8 @@
 
 正常关闭窗口时，阅读器会将主题、正文缩放、舒展排版、窗口位置、尺寸和最大化状态保存到 `%LOCALAPPDATA%\YasworMdReader\preferences.bin`。全屏时关闭会保存进入全屏前的窗口状态。关闭所有窗口后删除此文件可重置偏好。
 
+全屏时，停止操作约 1.8 秒后，滚动条、阅读进度线和代码复制按钮会自动隐藏。移动鼠标、滚动或按键即可恢复。拖动选区或滚动条时，控件会保持可见。
+
 按 `Enter` 查找后，当前匹配使用选区颜色，其余匹配以黄色标出。鼠标悬停在链接上时，窗口底部显示目标，右键可复制 Markdown 中的链接地址。底部细线显示阅读进度，拖动右侧滚动条可查看当前章节和百分比。
 
 ## 目录与阅读位置
@@ -111,7 +113,7 @@
 
 ## 图片预览
 
-单击文档中的本地图片即可在窗口内查看。滚轮以鼠标位置为中心缩放，也可以按 `+` 或 `-`。放大后按住左键拖动图片。缩放百分比以初始适应窗口的大小为基准。
+单击文档中的本地图片即可在窗口内查看。滚轮以鼠标位置为中心平滑缩放。关闭 Windows 动画效果后，滚轮缩放即时生效。按 `+` 或 `-` 可直接以窗口中心缩放。放大后按住左键拖动图片。缩放百分比以初始适应窗口的大小为基准。
 
 | 操作 | 快捷键或鼠标 |
 | --- | --- |

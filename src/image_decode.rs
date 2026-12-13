@@ -12,7 +12,8 @@ use windows::{
     core::PCWSTR,
     Win32::Foundation::GENERIC_READ,
     Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppPBGRA,
+        IWICBitmapSource, IWICImagingFactory,
         WICBitmapInterpolationModeLinear, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     },
     Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
@@ -56,21 +57,9 @@ unsafe fn decode_wic(path: &[u16]) -> Option<CpuImage>
         )
         .ok()?;
     let frame = decoder.GetFrame(0).ok()?;
-    let converter = factory.CreateFormatConverter().ok()?;
-    converter
-        .Initialize(
-            &frame,
-            &GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )
-        .ok()?;
-
     let mut width = 0u32;
     let mut height = 0u32;
-    converter.GetSize(&mut width, &mut height).ok()?;
+    frame.GetSize(&mut width, &mut height).ok()?;
     if width == 0 || height == 0 || width > 16000 || height > 16000
     {
         return None;
@@ -85,15 +74,32 @@ unsafe fn decode_wic(path: &[u16]) -> Option<CpuImage>
     (width, height) = preview_size(width, height);
     let stride = width.checked_mul(4)?;
     let mut pixels = vec![0u8; (stride as usize).checked_mul(height as usize)?];
+    // 不透明的 BGR 照片先缩小再补 alpha，避免转换原始大图的每个像素。
+    // 透明图仍先预乘再缩放，防止边缘出现杂色。
+    let convert = |source: &IWICBitmapSource| {
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter.Initialize(source, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+            None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        Some(converter)
+    };
     if original == (width, height)
     {
-        converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        convert(&frame)?.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
     }
     else
     {
         let scaler = factory.CreateBitmapScaler().ok()?;
-        scaler.Initialize(&converter, width, height, WICBitmapInterpolationModeLinear).ok()?;
-        scaler.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        if frame.GetPixelFormat().ok() == Some(GUID_WICPixelFormat24bppBGR)
+        {
+            scaler.Initialize(&frame, width, height, WICBitmapInterpolationModeLinear).ok()?;
+            convert(&scaler)?.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        }
+        else
+        {
+            let converter = convert(&frame)?;
+            scaler.Initialize(&converter, width, height, WICBitmapInterpolationModeLinear).ok()?;
+            scaler.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        }
     }
 
     Some(CpuImage
@@ -171,6 +177,7 @@ fn worker_scales_bitmap_and_survives_missing_file()
     }
     bmp[26] = 1;
     bmp[28] = 24;
+    bmp[54..].as_chunks_mut::<3>().0.fill([13, 59, 217]);
     let path = std::env::temp_dir().join(format!("yaswor-wic-{}.bmp", std::process::id()));
     std::fs::write(&path, bmp).unwrap();
     let decoder = Decoder::start(HWND::default()).unwrap();
@@ -180,6 +187,7 @@ fn worker_scales_bitmap_and_survives_missing_file()
     let image = result.unwrap().unwrap();
     assert_eq!(image.original, (8192, 1));
     assert_eq!(image.pixels.len(), 4096 * 4);
+    assert!(image.pixels.as_chunks::<4>().0.iter().all(|p| *p == [13, 59, 217, 255]));
     decoder.requests.send(path).unwrap();
     assert!(decoder.results.recv_timeout(Duration::from_secs(5)).unwrap().is_none());
 }

@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.2-153944)
-![Size](https://img.shields.io/badge/GNU-1008_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-1023_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **1008 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **1023 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
@@ -88,6 +88,8 @@ Press `Enter` to highlight the current match in the selection color and other ma
 
 After opening another document or following a heading link or outline entry, use `Alt + ←` to return to your previous paragraph and `Alt + →` to go forward. Scrolling, searching and reloading do not add entries. A new jump after going back clears the forward history. Each window keeps up to 64 positions in memory until it closes. Links handled by external applications stay outside this history.
 
+In full screen, scrollbars, the reading progress line and code copy buttons hide after about 1.8 seconds of inactivity. Move the pointer, scroll or press a key to show them again. They stay visible while you drag a selection or scrollbar.
+
 Right-click the document to open or reload a file, copy text, search, zoom, or switch themes. Press `F6` to show the outline, then click a heading to jump to it. Scroll over the outline to browse headings independently. In narrow windows the outline closes after you choose a heading.
 
 When you switch files or close the reader normally, it remembers the current block and your position within it. Reopening the same path restores that position. Major edits to the document may affect where you land.
@@ -113,7 +115,7 @@ The reader parses the full document when you open it and lays out only the text 
 
 ## Image preview
 
-Click a local image to view it inside the reader. Scroll to zoom around the pointer or press `+` and `-`. Drag to pan after zooming in. The percentage is relative to the initial fitted size.
+Click a local image to view it inside the reader. Scroll to zoom smoothly around the pointer. Turning off Windows animation effects makes wheel zoom instant. Press `+` or `-` to zoom immediately around the center. Drag to pan after zooming in. The percentage is relative to the initial fitted size.
 
 | Action | Keyboard or mouse |
 | --- | --- |

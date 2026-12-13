@@ -44,6 +44,8 @@ const WM_LOAD_IMAGE: u32 = WM_APP + 1;
 
 const RELOAD_TIMER: usize = 1;
 const COPY_TIMER: usize = 2;
+const IDLE_TIMER: usize = 3;
+const ZOOM_TIMER: usize = 4;
 
 struct App
 {
@@ -165,6 +167,11 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
 {
     unsafe
     {
+        if matches!(message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL |
+            WM_MOUSEHWHEEL | WM_KEYDOWN | WM_CAPTURECHANGED | 0x02A3)
+        {
+            show_controls(hwnd);
+        }
         match message
         {
             WM_NCCREATE =>
@@ -256,7 +263,12 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     }
                     else if app.painter.preview_open()
                     {
-                        app.painter.preview_zoom(delta, Some((cursor.x, cursor.y)));
+                        let mut enabled = 0i32;
+                        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+                            Some(std::ptr::from_mut(&mut enabled).cast()), Default::default());
+                        let smooth = enabled != 0 && (app.painter.zoom_pending()
+                            || SetTimer(Some(hwnd), ZOOM_TIMER, 15, None) != 0);
+                        app.painter.preview_wheel(delta, (cursor.x, cursor.y), smooth);
                     }
                     else if ctrl { app.painter.zoom(delta.signum()); }
                     else if !shift_down() || !app.painter.pan_horizontal(cursor.x, cursor.y, -delta)
@@ -265,6 +277,26 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     }
                     invalidate(hwnd);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == IDLE_TIMER =>
+            {
+                let _ = KillTimer(Some(hwnd), IDLE_TIMER);
+                if let Some(app) = app_mut(hwnd)
+                {
+                    if app.fullscreen.is_some() && app.painter.hide_controls() { invalidate(hwnd); }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == ZOOM_TIMER =>
+            {
+                let pending = app_mut(hwnd).is_some_and(|app| {
+                    if !app.painter.zoom_pending() { return false; }
+                    app.painter.advance_zoom();
+                    invalidate(hwnd);
+                    app.painter.zoom_pending()
+                });
+                if !pending { let _ = KillTimer(Some(hwnd), ZOOM_TIMER); }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == RELOAD_TIMER =>
@@ -514,6 +546,14 @@ struct Fullscreen
     outline: bool,
 }
 
+fn show_controls(hwnd: HWND)
+{
+    let Some(app) = app_mut(hwnd) else { return };
+    if app.fullscreen.is_none() { return; }
+    if std::mem::take(&mut app.painter.controls_hidden) { invalidate(hwnd); }
+    unsafe { SetTimer(Some(hwnd), IDLE_TIMER, 1800, None); }
+}
+
 fn toggle_fullscreen(hwnd: HWND)
 {
     let Some(app) = app_mut(hwnd) else { return };
@@ -523,6 +563,8 @@ fn toggle_fullscreen(hwnd: HWND)
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
         if let Some(saved) = app.fullscreen.take()
         {
+            let _ = KillTimer(Some(hwnd), IDLE_TIMER);
+            app.painter.controls_hidden = false;
             if saved.outline != app.painter.outline_open() { app.painter.toggle_outline(); }
             SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
             let _ = SetWindowPlacement(hwnd, &saved.placement);
@@ -543,6 +585,7 @@ fn toggle_fullscreen(hwnd: HWND)
             let outline = app.painter.outline_open();
             if outline { app.painter.toggle_outline(); }
             app.fullscreen = Some(Fullscreen { placement, style, outline });
+            show_controls(hwnd);
             let r = info.rcMonitor;
             SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
             if SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags).is_err()
@@ -697,9 +740,9 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool)
                     shell_open(hwnd, &path);
                 }
             }
-            k if k == VK_ADD.0 || k == VK_OEM_PLUS.0 => app.painter.preview_zoom(1.0, None),
-            k if k == VK_SUBTRACT.0 || k == VK_OEM_MINUS.0 => app.painter.preview_zoom(-1.0, None),
-            k if k == b'0' as u16 || k == VK_NUMPAD0.0 => app.painter.preview_zoom(0.0, None),
+            k if k == VK_ADD.0 || k == VK_OEM_PLUS.0 => app.painter.preview_zoom(1.0),
+            k if k == VK_SUBTRACT.0 || k == VK_OEM_MINUS.0 => app.painter.preview_zoom(-1.0),
+            k if k == b'0' as u16 || k == VK_NUMPAD0.0 => app.painter.preview_zoom(0.0),
             _ => return,
         }
         invalidate(hwnd);

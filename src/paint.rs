@@ -192,6 +192,7 @@ pub struct Painter
     press_code: Option<usize>,
     hover_link: bool,
     hover_point: Option<(i32, i32)>,
+    pub controls_hidden: bool,
     paint_error_shown: bool,
     pub style: Style,
     outline: outline::Outline,
@@ -257,6 +258,7 @@ impl Painter
                 press_code: None,
                 hover_link: false,
                 hover_point: None,
+                controls_hidden: false,
                 paint_error_shown: false,
                 style: Style::default(),
                 outline: outline::Outline::default(),
@@ -455,12 +457,15 @@ impl Painter
                 return;
             }
         }
-        if let Err(error) = self.prepare_view()
+        if !self.preview_open()
         {
-            self.report(hwnd, &error);
-            return;
+            if let Err(error) = self.prepare_view()
+            {
+                self.report(hwnd, &error);
+                return;
+            }
+            self.schedule_image(hwnd);
         }
-        if !self.preview_open() { self.schedule_image(hwnd); }
         if let Err(error) = self.paint_inner()
         {
             self.report(hwnd, &error);
@@ -625,6 +630,13 @@ impl Painter
         self.pan_grab = None;
         self.open_pressed = false;
         self.selecting = false;
+    }
+
+    pub fn hide_controls(&mut self) -> bool
+    {
+        if !self.can_reload() || self.hover_link || self.controls_hidden { return false; }
+        self.controls_hidden = true;
+        true
     }
 
     pub fn can_reload(&self) -> bool
@@ -960,8 +972,11 @@ impl Painter
                     self.draw_blocks(&rt, brushes, &view)?;
                 }
                 rt.PopAxisAlignedClip();
-                self.draw_scrollbar(&rt, brushes, &view);
-                self.draw_status(&rt, brushes, &view)?;
+                if !self.controls_hidden
+                {
+                    self.draw_scrollbar(&rt, brushes, &view);
+                    self.draw_status(&rt, brushes, &view)?;
+                }
                 if self.outline.open { self.draw_outline(&rt, brushes, &view)?; }
                 if self.find_open
                 {
@@ -1071,7 +1086,7 @@ impl Painter
                     top + laid.text_y + laid.text_h + 12.0);
                 fill_round(rt, &code_bg, panel, 8.0);
                 let left = self.copy_left(view);
-                if !block.text.is_empty() && left >= x
+                if !self.controls_hidden && !block.text.is_empty() && left >= x
                 {
                     if self.hover_point.is_some_and(|(px, py)| {
                         self.code_at(px_to_dip(px as f32, self.dpi), px_to_dip(py as f32, self.dpi), view) == Some(index)
@@ -1204,7 +1219,7 @@ impl Painter
             if laid.overflow > 0.0
             {
                 unsafe { rt.PopAxisAlignedClip(); }
-                if let Some(bar) = self.pan_bar(index, view)
+                if let Some(bar) = self.pan_bar(index, view).filter(|_| !self.controls_hidden)
                 {
                     let active = self.pan_grab.is_some_and(|(i, _)| i == index);
                     let h = if active { 5.0 } else { 3.0 };
@@ -2566,6 +2581,21 @@ mod tests
         p.fonts = Some(p.make_fonts()?);
         p.set_document(parse(source), None);
         Ok(p)
+    }
+
+    #[test]
+    fn idle_controls_keep_active_interactions_visible() -> WinResult<()>
+    {
+        let mut p = long_reader("[Read](a.md)")?;
+        p.hover_link = true;
+        assert!(!p.hide_controls());
+        p.pointer_leave();
+        p.scroll_grab = Some(0.0);
+        assert!(!p.hide_controls());
+        p.cancel_drag();
+        assert!(p.hide_controls());
+        assert!(!p.hide_controls());
+        Ok(())
     }
 
     #[test]

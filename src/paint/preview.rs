@@ -1,5 +1,6 @@
 //! 复用文档中的位图。预览时暂停缓存淘汰，关闭后继续原来的阅读进度。
 use super::*;
+use std::time::Instant;
 
 const BAR: f32 = 46.0;
 
@@ -9,6 +10,15 @@ pub(super) struct Preview
     zoom: f32,
     pan: Vector2,
     drag: Option<Vector2>,
+    motion: Option<Zoom>,
+}
+
+struct Zoom
+{
+    started: Instant,
+    from: f32,
+    to: f32,
+    cursor: Vector2,
 }
 
 struct Frame
@@ -50,12 +60,35 @@ impl Preview
 {
     pub(super) fn new(index: usize) -> Self
     {
-        Self { index, zoom: 1.0, pan: point(0.0, 0.0), drag: None }
+        Self { index, zoom: 1.0, pan: point(0.0, 0.0), drag: None, motion: None }
     }
 
     fn zoom_at(&mut self, frame: &Frame, cursor: Vector2, steps: f32)
     {
-        let zoom = (self.zoom * 1.25_f32.powf(steps)).clamp(1.0, 32.0);
+        self.motion = None;
+        self.set_zoom(frame, cursor, (self.zoom * 1.25_f32.powf(steps)).clamp(1.0, 32.0));
+    }
+
+    fn advance(&mut self, frame: &Frame, now: Instant)
+    {
+        let Some(motion) = &self.motion else { return };
+        let t = (now.duration_since(motion.started).as_secs_f32() / 0.12).min(1.0);
+        let zoom = motion.to + (motion.from - motion.to) * (1.0 - t).powi(3);
+        self.set_zoom(frame, motion.cursor, zoom);
+        if t >= 1.0 { self.motion = None; }
+    }
+
+    fn wheel(&mut self, frame: &Frame, cursor: Vector2, steps: f32, now: Instant)
+    {
+        self.advance(frame, now);
+        let target = self.motion.as_ref().filter(|m| (m.to - self.zoom) * steps > 0.0)
+            .map_or(self.zoom, |m| m.to);
+        let to = (target * 1.25_f32.powf(steps)).clamp(1.0, 32.0);
+        self.motion = (to != self.zoom).then_some(Zoom { started: now, from: self.zoom, to, cursor });
+    }
+
+    fn set_zoom(&mut self, frame: &Frame, cursor: Vector2, zoom: f32)
+    {
         let anchor = cursor - frame.center();
         let offset = frame.limit(self.zoom, self.pan);
         self.pan = frame.limit(zoom, anchor + (offset - anchor) * (zoom / self.zoom));
@@ -85,18 +118,35 @@ impl Painter
             px_to_dip(self.px_h as f32, self.dpi), size, self.dpi))
     }
 
-    pub fn preview_zoom(&mut self, steps: f32, cursor: Option<(i32, i32)>)
+    pub fn zoom_pending(&self) -> bool
+    {
+        self.preview.as_ref().is_some_and(|p| p.motion.is_some())
+    }
+
+    pub fn advance_zoom(&mut self)
+    {
+        if let (Some(frame), Some(image)) = (self.frame(), self.preview.as_mut())
+        {
+            image.advance(&frame, Instant::now());
+        }
+    }
+
+    pub fn preview_wheel(&mut self, steps: f32, (x, y): (i32, i32), smooth: bool)
     {
         let Some(frame) = self.frame() else { return };
         let Some(image) = self.preview.as_mut() else { return };
-        if steps == 0.0
-        {
-            *image = Preview::new(image.index);
-            return;
-        }
-        let pos = cursor.map(|(x, y)| point(px_to_dip(x as f32, self.dpi), px_to_dip(y as f32, self.dpi)))
-            .filter(|p| p.Y < frame.height).unwrap_or_else(|| frame.center());
-        image.zoom_at(&frame, pos, steps);
+        let pos = point(px_to_dip(x as f32, self.dpi), px_to_dip(y as f32, self.dpi));
+        let cursor = if pos.Y < frame.height { pos } else { frame.center() };
+        if smooth && image.drag.is_none() { image.wheel(&frame, cursor, steps, Instant::now()); }
+        else { image.zoom_at(&frame, cursor, steps); }
+    }
+
+    pub fn preview_zoom(&mut self, steps: f32)
+    {
+        let Some(frame) = self.frame() else { return };
+        let Some(image) = self.preview.as_mut() else { return };
+        if steps == 0.0 { *image = Preview::new(image.index); }
+        else { image.zoom_at(&frame, frame.center(), steps); }
     }
 
     pub fn preview_double_click(&mut self, x: i32, y: i32)
@@ -106,7 +156,7 @@ impl Painter
         {
             self.preview_press(px_to_dip(x as f32, self.dpi), y);
         }
-        else { self.preview_zoom(0.0, None); }
+        else { self.preview_zoom(0.0); }
     }
 
     pub(super) fn preview_press(&mut self, x: f32, y: f32) -> bool
@@ -117,9 +167,9 @@ impl Painter
         {
             let right = frame.width - x;
             if right < 52.0 { self.close_preview(); }
-            else if right < 96.0 { self.preview_zoom(1.0, None); }
-            else if right < 168.0 { self.preview_zoom(0.0, None); }
-            else if right < 212.0 { self.preview_zoom(-1.0, None); }
+            else if right < 96.0 { self.preview_zoom(1.0); }
+            else if right < 168.0 { self.preview_zoom(0.0); }
+            else if right < 212.0 { self.preview_zoom(-1.0); }
             return false;
         }
         let r = frame.bounds(image);
@@ -128,6 +178,7 @@ impl Painter
             self.close_preview();
             return false;
         }
+        image.motion = None;
         image.drag = Some(point(x, y));
         true
     }
@@ -210,11 +261,18 @@ mod tests
         p.scroll_by(120.0);
         let before = (p.scroll_y, p.scale);
         p.preview = Some(Preview::new(0));
-        p.preview_zoom(5.0, None);
+        p.preview_wheel(1.0, (320, 210), false);
+        assert!(!p.zoom_pending());
+        assert_eq!(p.preview.as_ref().unwrap().zoom, 1.25);
+        p.preview_zoom(4.0);
+        p.preview_wheel(1.0, (320, 210), true);
+        assert!(p.zoom_pending());
+        let offset = p.preview.as_ref().unwrap().pan;
         assert!(p.pointer_down(320.0, 210.0).capture);
+        assert!(!p.zoom_pending());
         p.pointer_move(380.0, 260.0);
         p.pointer_up();
-        assert_eq!(p.preview.as_ref().unwrap().pan, point(60.0, 50.0));
+        assert_eq!(p.preview.as_ref().unwrap().pan, offset + point(60.0, 50.0));
         p.preview_double_click(320, 210);
         assert_eq!(p.preview.as_ref().unwrap().zoom, 1.0);
         p.pointer_down(2.0, 20.0);
@@ -224,6 +282,27 @@ mod tests
         p.set_document(crate::document::parse("next"), None);
         assert!(!p.preview_open());
         Ok(())
+    }
+
+    #[test]
+    fn wheel_accumulates_steps_and_finishes_at_the_pointer()
+    {
+        use std::time::Duration;
+        let frame = Frame::new(832.0, 678.0, (1600, 1200), 96.0);
+        let mut image = Preview::new(0);
+        let cursor = point(300.0, 200.0);
+        let start = Instant::now();
+        let before = frame.bounds(&image);
+        image.wheel(&frame, cursor, 1.0, start);
+        image.wheel(&frame, cursor, 1.0, start);
+        image.advance(&frame, start + Duration::from_millis(40));
+        assert!(image.zoom > 1.0 && image.zoom < 1.5625);
+        image.advance(&frame, start + Duration::from_millis(140));
+        assert_eq!(image.zoom, 1.5625);
+        assert!(image.motion.is_none());
+        let after = frame.bounds(&image);
+        assert!(((cursor.X - after.left) / image.zoom - (cursor.X - before.left)).abs() < 0.01);
+        assert!(((cursor.Y - after.top) / image.zoom - (cursor.Y - before.top)).abs() < 0.01);
     }
 
     #[test]
