@@ -151,7 +151,7 @@ impl Painter
                         rect(9.0, y + 1.0, width - 9.0, y + ROW - 1.0), 6.0);
                 }
                 let brush = if current { &link } else if level == 1 { &ink } else { &muted };
-                label(&self.blocks[i].utf16, x, y, width - x - 18.0, brush, current || level == 1)?;
+                label(&self.blocks[i].utf16(), x, y, width - x - 18.0, brush, current || level == 1)?;
             }
             Ok(())
         })();

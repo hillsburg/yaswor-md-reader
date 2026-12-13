@@ -39,7 +39,7 @@ pub struct Cell
     pub align: Alignment,
 }
 
-/// 解析结果。`text` 与 `utf16` 是同一段文字的两种编码。
+/// 常驻 UTF-8 正文和 UTF-16 长度，排版可见块时再转换编码。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block
 {
@@ -48,11 +48,21 @@ pub struct Block
     pub indent: u8,
     pub lang: String,
     pub text: String,
-    pub utf16: Vec<u16>,
+    pub utf16_len: u32,
     pub runs: Vec<Run>,
     pub cells: Box<[Cell]>,
     /// 图片目标。本地路径、网络地址都先原样留下，打开文件时再解析。
     pub image_dest: Option<String>,
+}
+
+impl Block
+{
+    pub fn utf16(&self) -> Vec<u16>
+    {
+        let mut units = Vec::with_capacity(self.utf16_len as usize);
+        units.extend(self.text.encode_utf16());
+        units
+    }
 }
 
 /// 解析整篇 Markdown。
@@ -437,7 +447,7 @@ impl Builder
                 return;
             };
             frame.need_marker = false;
-            frame.marker.clone()
+            std::mem::take(&mut frame.marker)
         };
         self.block_is_list = true;
 
@@ -479,6 +489,15 @@ impl Builder
         {
             return;
         }
+        // 默认文字继承块样式。列表开头的标记需要独立的颜色和字距。
+        let marker = self.block_is_list && self.run_start == 0;
+        if !marker && self.bold == 0 && self.italic == 0 && self.strike == 0
+            && !self.code && self.link.is_none()
+        {
+            self.run_len = 0;
+            return;
+        }
+        if self.runs.is_empty() { self.runs.reserve_exact(if marker { 1 } else { 2 }); }
         self.runs.push(Run
         {
             start: self.run_start,
@@ -543,24 +562,6 @@ impl Builder
         let alt = std::mem::take(&mut self.image_alt);
         let indent = self.lists.iter().filter(|frame| frame.in_item).count() as u8;
         let quoted = self.quote_depth > 0;
-        let utf16: Vec<u16> = alt.encode_utf16().collect();
-        let runs = if utf16.is_empty()
-        {
-            Vec::new()
-        }
-        else
-        {
-            vec![Run
-            {
-                start: 0,
-                length: utf16.len() as u32,
-                bold: false,
-                italic: false,
-                strike: false,
-                code: false,
-                link: None,
-            }]
-        };
         self.blocks.push(Block
         {
             kind: Kind::Image,
@@ -568,9 +569,9 @@ impl Builder
             quoted,
             indent,
             lang: String::new(),
+            utf16_len: utf16_len(&alt),
             text: alt,
-            utf16,
-            runs,
+            runs: Vec::new(),
             image_dest: Some(dest),
         });
     }
@@ -596,7 +597,7 @@ impl Builder
             indent,
             lang: String::new(),
             text: String::new(),
-            utf16: Vec::new(),
+            utf16_len: 0,
             runs: Vec::new(),
             cells: Box::default(),
             image_dest: None,
@@ -606,7 +607,6 @@ impl Builder
     fn make_block(&mut self, kind: Kind, indent: u8, lang: String) -> Block
     {
         let text = std::mem::take(&mut self.text);
-        let utf16 = text.encode_utf16().collect();
         let runs = std::mem::take(&mut self.runs);
         Block
         {
@@ -615,7 +615,7 @@ impl Builder
             indent,
             lang,
             text,
-            utf16,
+            utf16_len: self.utf16_len,
             runs,
             cells: Box::default(),
             image_dest: None,
@@ -658,7 +658,7 @@ impl Builder
 
 fn utf16_len(text: &str) -> u32
 {
-    text.encode_utf16().count() as u32
+    if text.is_ascii() { text.len() as u32 } else { text.encode_utf16().count() as u32 }
 }
 
 fn heading_number(level: HeadingLevel) -> u8

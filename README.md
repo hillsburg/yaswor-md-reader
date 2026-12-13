@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![版本](https://img.shields.io/badge/版本-0.0.1-153944)
-![体积](https://img.shields.io/badge/GNU-967_KiB-087e80)
+![体积](https://img.shields.io/badge/GNU-961_KiB-087e80)
 [![许可证](https://img.shields.io/badge/许可-MIT-153944)](LICENSE)
 
 一款 Windows 原生 Markdown 阅读器。把文件拖进窗口就能读，按空格翻页，按 `Ctrl + F` 查找。适合快速查看项目 README、使用手册和本地笔记。
 
-程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **967 KiB**，实际大小随工具链和构建配置变化。
+程序是单个 EXE，无需安装。当前 x64 GNU 版 Release 构建约 **961 KiB**，实际大小随工具链和构建配置变化。
 
 **[下载 Windows x64 版](https://github.com/hillsburg/yaswor-md-reader/releases)** · 发布后，在对应版本的 Assets 中选择以 `-windows-x64.exe` 结尾的文件。也可以直接[从源码构建](#从源码构建)。
 
@@ -100,6 +100,16 @@ cargo build --release --locked
 ```
 
 项目用 [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) 解析 Markdown，通过 Win32 创建窗口，使用 DirectWrite 排版、Direct2D 绘制，图片解码交给 Windows Imaging Component。运行时无需浏览器内核或 WebView。
+
+## 性能复测
+
+构建 Release 版后，在仓库根目录运行 `.\scripts\benchmark.ps1`。脚本在 `target\benchmark` 生成 10 MiB 的英文 Markdown，内容包含标题、列表、粗体和链接。空窗口与样例各启动 5 次。可以用 `-Exe` 指定另一个构建，用 `-Runs` 调整次数。
+
+- `OpenMs` 从创建进程前计到窗口空闲并处理完一次同步绘制消息。脚本使用隐藏窗口，系统文件缓存可能已预热，结果不能代表冷启动到首帧上屏的时间。
+- `PrivateMiB` 是进程专用提交量，`WorkingMiB` 是包含共享页的驻留工作集。两者均在上述计时结束 200 毫秒后采样。
+- `PageMs` 是连续 30 次翻页与绘制消息的平均处理时间。隐藏窗口可能省略实际呈现，不能据此计算屏幕帧率。
+
+阅读器采用 Direct2D 软件渲染。测试高分辨率图片、连续缩放和快速滚动时，还应在可见窗口观察 CPU 占用和流畅度。
 
 ## 许可证
 

@@ -150,7 +150,7 @@ pub struct Painter
     brushes: Option<Brushes>,
     fonts: Option<Fonts>,
     blocks: Vec<Block>,
-    jobs: Vec<Option<ImageJob>>,
+    jobs: Vec<Option<Box<ImageJob>>>,
     decoder: Option<Decoder>,
     loading: Option<(u64, usize)>,
     generation: u64,
@@ -319,7 +319,7 @@ impl Painter
         self.hover_link = false;
         self.jobs = blocks
             .iter()
-            .map(|block| classify_image(base, block))
+            .map(|block| classify_image(base, block).map(Box::new))
             .collect();
         self.pending_position = None;
         self.outline.headings = blocks.iter().enumerate()
@@ -341,15 +341,21 @@ impl Painter
         }
     }
 
-    // 只保留视口及上下半屏的位图。滚出缓存后仍保留尺寸，避免滚动条跳动。
-    fn schedule_image(&mut self, hwnd: windows::Win32::Foundation::HWND)
+    fn image_window(&self) -> std::ops::Range<usize>
     {
-        if self.loading.is_some() || self.rt.is_none() { return; }
         let top = self.scroll_y;
         let h = self.view().view_h;
         let first = self.laid.partition_point(|l| l.y + l.height < top - h * 0.5);
         let end = self.laid.partition_point(|l| l.y <= top + h * 1.5);
-        let visible = self.laid.partition_point(|l| l.y + l.height < top);
+        first..end
+    }
+
+    // 只保留视口及上下半屏的位图。滚出缓存后仍保留尺寸，避免滚动条跳动。
+    fn schedule_image(&mut self, hwnd: windows::Win32::Foundation::HWND)
+    {
+        if self.rt.is_none() { return; }
+        let std::ops::Range { start: first, end } = self.image_window();
+        let visible = self.laid.partition_point(|l| l.y + l.height < self.scroll_y);
         let mut budget = 64 * 1024 * 1024;
         let mut next = None;
         let mut keep = visible..visible;
@@ -362,7 +368,7 @@ impl Painter
             budget -= bytes;
             keep.start = keep.start.min(i);
             keep.end = keep.end.max(i + 1);
-            if next.is_none() && job.bitmap.is_none()
+            if self.loading.is_none() && next.is_none() && job.bitmap.is_none()
             {
                 next = Some((i, job.path.clone()));
             }
@@ -390,7 +396,16 @@ impl Painter
         let prior = self.image_px(index);
         if let Some(image) = result
         {
-            if let Some(bitmap) = self.upload(&image)
+            // 快速翻页时解码可能滞后。保留已知尺寸，跳过已经离开缓存区的位图上传。
+            if !self.image_window().contains(&index)
+            {
+                if let Some(job) = &mut self.jobs[index]
+                {
+                    job.original = Some(image.original);
+                    if prior == job.original { return; }
+                }
+            }
+            else if let Some(bitmap) = self.upload(&image)
             {
                 if let Some(job) = &mut self.jobs[index]
                 {
@@ -509,29 +524,24 @@ impl Painter
         {
             return None;
         }
-        let mut parts = Vec::new();
+        let mut result = String::new();
         for index in start.block..=end.block
         {
-            let Some((from, to)) = self.span_in(index, start, end) else
-            {
-                continue;
-            };
+            let Some((from, to)) = self.span_in(index, start, end) else { continue };
             let block = &self.blocks[index];
-            let from = from as usize;
-            let to = (to as usize).min(block.utf16.len());
-            if from < to
+            let to = to.min(block.utf16_len);
+            if from >= to { continue; }
+            if !result.is_empty() { result.push('\n'); }
+            if from == 0 && to == block.utf16_len
             {
-                parts.push(String::from_utf16_lossy(&block.utf16[from..to]));
+                result.push_str(&block.text);
+            }
+            else
+            {
+                result.push_str(&String::from_utf16_lossy(&block.utf16()[from as usize..to as usize]));
             }
         }
-        if parts.is_empty()
-        {
-            None
-        }
-        else
-        {
-            Some(parts.join("\n"))
-        }
+        (!result.is_empty()).then_some(result)
     }
 
     pub fn select_all(&mut self)
@@ -545,7 +555,7 @@ impl Painter
         self.caret = Some(Caret
         {
             block: last,
-            pos: self.blocks[last].utf16.len() as u32,
+            pos: self.blocks[last].utf16_len,
         });
     }
 
@@ -560,7 +570,7 @@ impl Painter
             return;
         };
         let block = &self.blocks[caret.block];
-        let (from, to) = word_bounds(&block.utf16, caret.pos);
+        let (from, to) = word_bounds(&block.utf16(), caret.pos);
         self.anchor = Some(Caret { block: caret.block, pos: from });
         self.caret = Some(Caret { block: caret.block, pos: to });
     }
@@ -1078,7 +1088,7 @@ impl Painter
             let result = (|| -> WinResult<()> {
                 if let Some(layout) = laid.layout.as_ref()
                 {
-                    draw(layout, x, 0..block.utf16.len() as u32)?;
+                    draw(layout, x, 0..block.utf16_len)?;
                 }
                 if !laid.cells.is_empty()
                 {
@@ -1290,7 +1300,8 @@ impl Painter
         {
             let props = D2D1_RENDER_TARGET_PROPERTIES
             {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                // 以文字为主的窗口使用软件目标，减少启动时的图形设备和显存开销。
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT
                 {
                     format: DXGI_FORMAT_UNKNOWN,
@@ -1426,7 +1437,7 @@ impl Painter
         let mut measure = |index: usize| -> WinResult<f32> {
             let line = &mut self.laid[index];
             let block = &self.blocks[index];
-            if line.layout.is_none() && line.cells.is_empty() && (!block.utf16.is_empty() || !block.cells.is_empty())
+            if line.layout.is_none() && line.cells.is_empty() && (!block.text.is_empty() || !block.cells.is_empty())
             {
                 let width = (view.col - line.indent - side_padding(block)).max(1.0);
                 let format = format_for(fonts, block);
@@ -1788,7 +1799,7 @@ impl Painter
         {
             return None;
         }
-        let len = self.blocks.get(index)?.utf16.len() as u32;
+        let len = self.blocks.get(index)?.utf16_len;
         let from = if index == start.block { start.pos } else { 0 };
         let to = if index == end.block { end.pos } else { len };
         if from >= to
@@ -1872,7 +1883,7 @@ fn body_line(spacious: bool) -> f32 { if spacious { 1.95 } else { 1.65 } }
 
 fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool) -> f32
 {
-    if block.utf16.is_empty() { return 0.0; }
+    if block.text.is_empty() { return 0.0; }
     let size = match block.kind
     {
         Kind::Heading(level) => HEADINGS[(level as usize - 1).min(5)],
@@ -1880,7 +1891,7 @@ fn estimate_height(block: &Block, width: f32, scale: f32, spacious: bool) -> f32
         _ => BODY_SIZE,
     } * scale;
     let columns = (width.max(40.0) / (size * 0.65)).max(1.0);
-    let mut rows = (block.utf16.len() as f32 / columns).ceil();
+    let mut rows = (block.utf16_len as f32 / columns).ceil();
     if block.kind == Kind::Code
     {
         rows = block.text.lines().count().max(1) as f32;
@@ -1948,13 +1959,14 @@ fn layout_row(
 ) -> WinResult<(Box<[CellLayout]>, f32)>
 {
     use pulldown_cmark::Alignment;
+    let utf16 = block.utf16();
     let mut cells = Vec::with_capacity(block.cells.len());
     let col = width / block.cells.len() as f32;
     let inset = (col * 0.08).min(12.0);
     let mut height = 0.0_f32;
     for (i, cell) in block.cells.iter().enumerate()
     {
-        let text = &block.utf16[cell.start as usize..cell.end as usize];
+        let text = &utf16[cell.start as usize..cell.end as usize];
         let layout = unsafe {
             let layout = factory.CreateTextLayout(text, format, (col - inset * 2.0).max(1.0), 100_000.0)?;
             layout.SetTextAlignment(match cell.align {
@@ -1987,7 +1999,7 @@ fn layout_block(
 {
     let layout = unsafe
     {
-        factory.CreateTextLayout(&block.utf16, format, width, 100_000.0)?
+        factory.CreateTextLayout(&block.utf16(), format, width, 100_000.0)?
     };
     if matches!(block.kind, Kind::Code)
     {
@@ -2006,7 +2018,7 @@ fn layout_block(
     }
     unsafe
     {
-        apply_runs(&layout, block, scale, brushes.map(|b| &b.link), 0..block.utf16.len() as u32)?;
+        apply_runs(&layout, block, scale, brushes.map(|b| &b.link), 0..block.utf16_len)?;
     }
     Ok(layout)
 }
@@ -2297,6 +2309,40 @@ mod tests
         p.fonts = Some(p.make_fonts()?);
         p.set_document(parse(source), None);
         Ok(p)
+    }
+
+    #[test]
+    fn mixed_unicode_selection_and_unclosed_markup() -> WinResult<()>
+    {
+        let mut p = long_reader("甲😀 **中**\n\n- [x] done\n\n\x60\x60\x60rust\n🦀 let n = 1;\n")?;
+        assert_eq!(p.blocks[0].runs.len(), 1);
+        assert_eq!(p.blocks[0].runs[0].start, 4);
+        for b in &p.blocks { assert_eq!(b.utf16_len as usize, b.utf16().len()); }
+        p.anchor = Some(Caret { block: 0, pos: 1 });
+        p.caret = Some(Caret { block: 2, pos: 2 });
+        assert_eq!(p.copy_text().as_deref(), Some("😀 中\n[x] done\n🦀"));
+        p.select_all();
+        assert_eq!(p.copy_text().as_deref(), Some("甲😀 中\n[x] done\n🦀 let n = 1;"));
+        Ok(())
+    }
+
+    #[test]
+    fn late_image_result_keeps_size_without_uploading_offscreen_pixels() -> WinResult<()>
+    {
+        use std::sync::mpsc::channel;
+        let mut p = long_reader(&format!("![pic](a.png)\n\n{}", "text\n\n".repeat(200)))?;
+        let (requests, _) = channel();
+        let (tx, results) = channel();
+        p.decoder = Some(Decoder { requests, results });
+        p.loading = Some((p.generation, 0));
+        p.scroll_edge(true);
+        tx.send(Some(CpuImage { original: (10, 10), width: 10, height: 10,
+            stride: 40, pixels: vec![0; 400] })).unwrap();
+        p.finish_image();
+        assert_eq!(p.image_px(0), Some((10, 10)));
+        assert!(p.cached.is_empty());
+        assert_eq!(p.scroll_y, p.max_scroll());
+        Ok(())
     }
 
     #[test]

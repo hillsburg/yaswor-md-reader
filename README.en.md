@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.1-153944)
-![Size](https://img.shields.io/badge/GNU-967_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-961_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **967 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **961 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
@@ -100,6 +100,16 @@ cargo build --release --locked
 ```
 
 Yaswor MD Reader uses [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) to parse Markdown, Win32 for the window, DirectWrite for text layout, Direct2D for rendering, and Windows Imaging Component for image decoding. It runs without a browser engine or WebView.
+
+## Performance checks
+
+After a release build, run `.\scripts\benchmark.ps1` from the repository root. It generates 10 MiB of English Markdown with headings, lists, bold text and links under `target\benchmark`. The script launches the empty reader and the sample five times each. Use `-Exe` to compare another build and `-Runs` to change the run count.
+
+- `OpenMs` measures process launch through input idle and one synchronous paint message. The window is hidden and file caches may be warm. This does not measure cold startup to the first visible frame.
+- `PrivateMiB` measures private committed memory. `WorkingMiB` includes shared resident pages. Both are sampled 200 ms after the startup measurement.
+- `PageMs` averages 30 page-down and paint message pairs. A hidden window can skip presentation, so this value cannot predict display frame rates.
+
+The reader uses Direct2D software rendering. Check CPU usage and responsiveness in a visible window when testing high-resolution images, repeated zooming or fast scrolling.
 
 ## License
 
