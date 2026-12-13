@@ -6,6 +6,7 @@
 
 mod document;
 mod highlight;
+mod history;
 mod image_decode;
 mod paint;
 mod positions;
@@ -48,6 +49,7 @@ struct App
     path: Option<PathBuf>,
     watch: watch::Watch,
     recent: Vec<PathBuf>,
+    history: history::History,
     fullscreen: Option<Fullscreen>,
     position_key: Option<u64>,
     hand: HCURSOR,
@@ -107,6 +109,7 @@ fn run() -> windows::core::Result<()>
             path: None,
             watch: watch::Watch::default(),
             recent: Vec::new(),
+            history: history::History::default(),
             fullscreen: None,
             position_key: None,
             hand,
@@ -247,6 +250,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 if let Some(app) = app_mut(hwnd)
                 {
                     let effect = app.painter.pointer_down(loword(lparam) as f32, hiword(lparam) as f32);
+                    if let Some(pos) = effect.departure { app.record_jump(pos); }
                     if effect.capture
                     {
                         let _ = SetCapture(hwnd);
@@ -362,10 +366,31 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 show_menu(hwnd, pt);
                 LRESULT(0)
             }
+            WM_SYSKEYDOWN if lparam.0 & (1 << 29) != 0
+                && [VK_LEFT.0, VK_RIGHT.0].contains(&(wparam.0 as u16)) =>
+            {
+                if lparam.0 & (1 << 30) == 0
+                {
+                    on_key(hwnd, if wparam.0 == VK_LEFT.0 as usize { VK_BROWSER_BACK.0 }
+                        else { VK_BROWSER_FORWARD.0 }, false);
+                }
+                LRESULT(0)
+            }
+            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => LRESULT(1),
+            WM_XBUTTONUP =>
+            {
+                match wparam.0 >> 16
+                {
+                    1 => on_key(hwnd, VK_BROWSER_BACK.0, false),
+                    2 => on_key(hwnd, VK_BROWSER_FORWARD.0, false),
+                    _ => {}
+                }
+                LRESULT(1)
+            }
             WM_KEYDOWN =>
             {
                 // 切换阅读模式时忽略长按重复消息。
-                if ![VK_F6.0, VK_F7.0, VK_F8.0, VK_F11.0].contains(&(wparam.0 as u16)) || lparam.0 & (1 << 30) == 0
+                if ![VK_F6.0, VK_F7.0, VK_F8.0, VK_F11.0, VK_BROWSER_BACK.0, VK_BROWSER_FORWARD.0].contains(&(wparam.0 as u16)) || lparam.0 & (1 << 30) == 0
                 {
                     on_key(hwnd, wparam.0 as u16, control_down());
                 }
@@ -527,6 +552,9 @@ fn show_menu(hwnd: HWND, pt: POINT)
         ]
     }
     else { &[
+        (VK_BROWSER_BACK.0, "后退\tAlt+←", app.history.can_go(false), false),
+        (VK_BROWSER_FORWARD.0, "前进\tAlt+→", app.history.can_go(true), false),
+        (0, "", true, false),
         (b'O' as u16, "打开文件…\tCtrl+O", true, false),
         (b'R' as u16, "重新加载\tCtrl+R", loaded, false),
         (0, "", true, false),
@@ -644,6 +672,11 @@ fn on_key(hwnd: HWND, key: u16, ctrl: bool)
 
     match key
     {
+        value if value == VK_BROWSER_BACK.0 || value == VK_BROWSER_FORWARD.0 =>
+        {
+            app.navigate(value == VK_BROWSER_FORWARD.0);
+            return;
+        }
         value if value == VK_F11.0 || (value == VK_ESCAPE.0 && app.fullscreen.is_some()
             && !app.painter.outline_open()) =>
         {
@@ -802,7 +835,39 @@ impl App
         invalidate(self.hwnd);
     }
 
+    fn record_jump(&mut self, pos: positions::Position)
+    {
+        if let Some(path) = &self.path
+        {
+            if pos != self.painter.bookmark() { self.history.record(path, pos); }
+        }
+    }
+
+    fn navigate(&mut self, forward: bool)
+    {
+        let Some(target) = self.history.target(forward).cloned() else { return };
+        let Some(current) = self.path.clone() else { return };
+        let pos = self.painter.bookmark();
+        if target.path != current && !self.load_path(&target.path) { return; }
+        self.history.arrive(forward, current, pos);
+        self.painter.resume(target.pos);
+        invalidate(self.hwnd);
+    }
+
     fn open_path(&mut self, path: &Path) -> bool
+    {
+        let previous = self.path.clone();
+        let key = self.position_key;
+        let pos = self.painter.bookmark();
+        if !self.load_path(path) { return false; }
+        if let Some(previous) = previous
+        {
+            if key != self.position_key { self.history.record(&previous, pos); }
+        }
+        true
+    }
+
+    fn load_path(&mut self, path: &Path) -> bool
     {
         let stamp = watch::stamp(path);
         match read_text(path)
@@ -848,7 +913,8 @@ impl App
         let href = href.trim();
         if let Some(anchor) = href.strip_prefix('#')
         {
-            self.painter.scroll_to_anchor(anchor);
+            let pos = self.painter.bookmark();
+            if self.painter.scroll_to_anchor(anchor) { self.record_jump(pos); }
             invalidate(self.hwnd);
             return;
         }
@@ -867,11 +933,16 @@ impl App
         let ext = extension(&path);
         if matches!(ext.as_str(), "md" | "markdown" | "txt" | "mdx")
         {
+            let key = self.position_key;
+            let pos = self.painter.bookmark();
             if self.open_path(&path)
             {
                 if let Some(anchor) = anchor
                 {
-                    self.painter.scroll_to_anchor(anchor);
+                    if self.painter.scroll_to_anchor(anchor) && key == self.position_key
+                    {
+                        self.record_jump(pos);
+                    }
                     invalidate(self.hwnd);
                 }
             }

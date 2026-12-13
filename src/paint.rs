@@ -42,6 +42,7 @@ pub struct PointerEffect
     pub capture: bool,
     pub redraw: bool,
     pub link: Option<String>,
+    pub departure: Option<crate::positions::Position>,
 }
 
 struct Fonts
@@ -658,9 +659,10 @@ impl Painter
         {
             return effect(self.preview_press(x, y), true, None);
         }
+        let departure = self.outline_hit(x, y, &view).map(|_| self.bookmark());
         if self.outline_press(x, y, &view)
         {
-            return effect(false, true, None);
+            return PointerEffect { departure, ..effect(false, true, None) };
         }
         if self.open_hit(x, y, &view)
         {
@@ -1867,6 +1869,7 @@ fn effect(capture: bool, redraw: bool, link: Option<String>) -> PointerEffect
         capture,
         redraw,
         link,
+        departure: None,
     }
 }
 
@@ -2456,6 +2459,28 @@ mod tests
         let code_block = &p.laid[2001];
         assert!(p.scroll_y > code_block.y + p.view().view_h);
         assert!(code_block.y + code_block.height - p.scroll_y < p.view().view_h);
+        Ok(())
+    }
+
+    #[test]
+    fn anchor_and_outline_history_restore_the_departure_paragraph() -> WinResult<()>
+    {
+        let body = "正文\n\n".repeat(60);
+        let mut p = long_reader(&format!("# Start\n\n{body}## Middle\n\n{body}## End\n\n{body}"))?;
+        p.toggle_outline();
+        p.resume((12, 0.4, false));
+        let origin = p.bookmark();
+        assert!(p.scroll_to_anchor("Middle"));
+        let middle = p.bookmark();
+        let effect = p.pointer_down(32.0, 142.0);
+        assert_eq!(effect.departure, Some(middle));
+        assert!(p.bookmark().0 > middle.0);
+        p.resume(effect.departure.unwrap());
+        assert_eq!(p.bookmark().0, middle.0);
+        p.resume(origin);
+        assert_eq!(p.bookmark().0, 12);
+        assert!((p.bookmark().1 - 0.4).abs() < 0.001);
+        assert!(p.pointer_down(20.0, 10.0).departure.is_none());
         Ok(())
     }
 

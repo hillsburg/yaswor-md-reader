@@ -4,12 +4,12 @@
 
 [![Windows x64](https://img.shields.io/badge/Windows-x64-087e80)](https://github.com/hillsburg/yaswor-md-reader/releases)
 ![Version](https://img.shields.io/badge/version-0.0.1-153944)
-![Size](https://img.shields.io/badge/GNU-961_KiB-087e80)
+![Size](https://img.shields.io/badge/GNU-966_KiB-087e80)
 [![License](https://img.shields.io/badge/license-MIT-153944)](LICENSE)
 
 A native Markdown reader for Windows. Drag a file into the window, press `Space` to turn the page, or use `Ctrl + F` to search. It's handy for reading project READMEs, manuals, and local notes.
 
-The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **961 KiB**. File size varies with the toolchain and build settings.
+The reader runs from a single EXE with no installation required. The current x64 GNU release build is about **966 KiB**. File size varies with the toolchain and build settings.
 
 **[Download for Windows x64](https://github.com/hillsburg/yaswor-md-reader/releases)** · Once a release is available, choose the file ending in `-windows-x64.exe` under Assets. You can also [build from source](#build-from-source).
 
@@ -18,6 +18,8 @@ The reader runs from a single EXE with no installation required. The current x64
 [View the dark mode screenshot](assets/preview-dark.png)
 
 [Open the feature sample](SAMPLE.md) · Keep the `assets` and `samples` folders alongside it to try images, links and text encodings.
+
+[Keyboard and mouse shortcuts](#reading-controls) · [Image shortcuts](#image-preview)
 
 ## Open a document
 
@@ -33,10 +35,18 @@ The reader is read-only. When you save a local file in another editor, the reade
 
 | Action | Keyboard or mouse |
 | --- | --- |
+| Open a file | `Ctrl + O`, drop a file or click the button on the start screen |
+| Reload the current file | `Ctrl + R` |
+| Go back | `Alt + ←`, the back mouse button or the browser Back key |
+| Go forward | `Alt + →`, the forward mouse button or the browser Forward key |
+| Open the context menu | Right-click, press the Menu key or use `Shift + F10` for Back, Forward and recent files |
 | Next / previous page | `Space` / `Shift + Space` or `Page Down` / `Page Up` |
 | Scroll up / down | `↑` / `↓` or the mouse wheel |
+| Move through the document | Drag the right scrollbar or click above or below the thumb to page |
+| Pan wide tables and long code lines | `Shift + mouse wheel`, horizontal trackpad scrolling or drag the bottom bar |
 | Jump to the beginning / end | `Home` / `End` |
 | Find text | Press `Ctrl + F`, type or paste a search term, then press `Enter` |
+| Edit the search term | `Ctrl + V` to paste, `Backspace` to remove a character, `Space` to insert a space |
 | Find the next match | Press `Enter` or `Ctrl + F` again. The search bar shows the current match number and total. |
 | Find the previous match | `Shift + Enter` |
 | Close the search bar | `Esc` |
@@ -48,8 +58,15 @@ The reader is read-only. When you save a local file in another editor, the reade
 | Toggle light and dark modes | `F8` for the current window |
 | Select text | Drag to select, double-click a word, or press `Ctrl + A` to select all |
 | Copy selected text | `Ctrl + C` |
+| Copy an entire code block | Click **复制** at the top right of the block |
+| Close the active view | `Esc` closes one layer at a time, starting with image preview, then search, outline and full screen |
+| Close the window | `Alt + F4` |
+
+Zoom also works with the numeric keypad plus and minus keys. Reset document zoom with `Ctrl + 0` on the main keyboard. See [image preview shortcuts](#image-preview).
 
 ## Navigation and reading position
+
+After opening another document or following a heading link or outline entry, use `Alt + ←` to return to your previous paragraph and `Alt + →` to go forward. Scrolling, searching and reloading do not add entries. A new jump after going back clears the forward history. Each window keeps up to 64 positions in memory until it closes. Links handled by external applications stay outside this history.
 
 Right-click the document to open or reload a file, copy text, search, zoom, or switch themes. Press `F6` to show the outline, then click a heading to jump to it. Scroll over the outline to browse headings independently. In narrow windows the outline closes after you choose a heading.
 
@@ -79,9 +96,13 @@ Click a local image to view it inside the reader. Scroll to zoom around the poin
 
 | Action | Keyboard or mouse |
 | --- | --- |
+| Zoom the image | Mouse wheel, `+` or `-`, including the numeric keypad |
+| Pan a zoomed image | Hold the left mouse button and drag |
 | Fit to window | Press `0`, double-click the image, or click the zoom percentage |
 | Open the original in your default viewer | `Enter` |
 | Return to the document | Press `Esc`, click outside the image, or click × at the bottom right |
+
+Both the main keyboard and keypad `0` restore the fitted size. `F8` and `Ctrl + O` still work. Close the preview before navigating back or forward.
 
 The preview reuses the cached bitmap. Large images may be downsampled. Press `Enter` to inspect the original detail.
 
