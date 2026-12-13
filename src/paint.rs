@@ -21,10 +21,14 @@ use crate::document::{Block, Kind};
 use crate::image_decode::{Decoder, CpuImage};
 use crate::util::{dip_to_px, heading_key, px_to_dip};
 
-const DOC_TOP: f32 = 28.0;
+const DOC_TOP: f32 = 30.0;
 const DOC_BOTTOM: f32 = 48.0;
-const COLUMN_MAX: f32 = 760.0;
-const MARGIN: f32 = 36.0;
+const COLUMN_MAX: f32 = 816.0;
+const CODE_PAD: f32 = 16.0;
+const QUOTE_PAD: f32 = 18.0;
+const BODY_SIZE: f32 = 16.5;
+const CODE_SIZE: f32 = 14.5;
+const HEADINGS: [f32; 6] = [30.0, 22.0, 19.0, 17.5, 16.5, 15.5];
 const GUTTER: f32 = 14.0;
 const FIND_H: f32 = 42.0;
 
@@ -50,7 +54,10 @@ struct Brushes
 {
     text: ID2D1SolidColorBrush,
     muted: ID2D1SolidColorBrush,
+    heading: ID2D1SolidColorBrush,
+    quote_bg: ID2D1SolidColorBrush,
     code_bg: ID2D1SolidColorBrush,
+    inline_bg: ID2D1SolidColorBrush,
     quote: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
     select: ID2D1SolidColorBrush,
@@ -678,7 +685,7 @@ impl Painter
         unsafe
         {
             rt.BeginDraw();
-            let background = rgb(246, 243, 236);
+            let background = rgb(252, 251, 248);
             rt.Clear(Some(&background as *const _));
             let clip = rect(0.0, 0.0, view.width, view.view_h);
             rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -728,26 +735,28 @@ impl Painter
         {
             return Ok(());
         };
-        let text = "把 Markdown 文件拖到这里\n\nCtrl+O    打开\nCtrl+F    查找\nCtrl+滚轮  调整字号\n空格      向下翻页";
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let layout = unsafe
+        let title = as_brush(&brushes.heading)?;
+        let muted = as_brush(&brushes.muted)?;
+        let accent = as_brush(&brushes.quote)?;
+        let center = view.width * 0.5;
+        let top = (view.view_h * 0.45 - 58.0).max(0.0);
+        fill_round(rt, &accent, rect(center - 18.0, top, center + 18.0, top + 3.0), 1.5);
+        let mut y = top + 16.0;
+        for (text, font, brush) in [
+            ("Yaswor MD Reader", &fonts.heading[1], &title),
+            ("拖入 Markdown 文件，或按 Ctrl + O 打开", &fonts.hint, &muted),
+        ]
         {
-            self.dwrite.CreateTextLayout(
-                &utf16,
-                &fonts.hint,
-                view.col,
-                view.view_h,
-            )?
-        };
-        let brush = as_brush(&brushes.muted)?;
-        unsafe
-        {
-            rt.DrawTextLayout(
-                point(view.origin_x, view.view_h * 0.28),
-                &layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            unsafe
+            {
+                let layout = self.dwrite.CreateTextLayout(&utf16, font, view.col, view.view_h)?;
+                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics)?;
+                rt.DrawTextLayout(point(view.origin_x, y), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                y += metrics.height + 10.0;
+            }
         }
         Ok(())
     }
@@ -760,6 +769,9 @@ impl Painter
     ) -> WinResult<()>
     {
         let text_brush = as_brush(&brushes.text)?;
+        let heading = as_brush(&brushes.heading)?;
+        let inline_bg = as_brush(&brushes.inline_bg)?;
+        let quote_bg = as_brush(&brushes.quote_bg)?;
         let code_bg = as_brush(&brushes.code_bg)?;
         let quote = as_brush(&brushes.quote)?;
         let select = as_brush(&brushes.select)?;
@@ -776,24 +788,33 @@ impl Painter
             }
             let block = &self.blocks[index];
             let x = view.origin_x + laid.indent;
+            let right = view.origin_x + view.col;
+            let content_top = top + laid.image_y;
             if matches!(block.kind, Kind::Code)
             {
-                let box_rect = rect(
-                    x - 8.0,
-                    top + laid.text_y - 8.0,
-                    view.origin_x + view.col,
-                    top + laid.text_y + laid.text_h + 8.0,
-                );
-                unsafe { rt.FillRectangle(&box_rect, &code_bg) };
+                let panel = rect(x - CODE_PAD, content_top - 12.0, right,
+                    top + laid.text_y + laid.text_h + 12.0);
+                fill_round(rt, &code_bg, panel, 8.0);
                 if !block.lang.is_empty()
                 {
-                    self.draw_label(rt, &muted, &block.lang, view.origin_x + view.col - 8.0, top + 2.0)?;
+                    self.draw_label(rt, &muted, &block.lang, x, content_top, right - x - CODE_PAD)?;
                 }
             }
             if block.quoted
             {
-                let bar = rect(x - 14.0, top + 4.0, x - 11.0, top + laid.height - 6.0);
-                unsafe { rt.FillRectangle(&bar, &quote) };
+                let is_code = block.kind == Kind::Code;
+                let inset = if is_code { 12.0 } else { 10.0 };
+                let panel = rect(x - side_padding(block), content_top - inset, right,
+                    top + laid.text_y + laid.text_h + inset);
+                if !is_code { fill_round(rt, &quote_bg, panel, 6.0); }
+                let bar = rect(panel.left, panel.top, panel.left + 3.0, panel.bottom);
+                fill_round(rt, &quote, bar, 1.5);
+            }
+            if block.kind == Kind::Heading(1) && !block.quoted
+            {
+                let y = top + laid.text_y + laid.text_h + 8.0;
+                unsafe { rt.DrawLine(point(x, y), point(right, y), &rule, 1.0, None) };
+                fill_round(rt, &quote, rect(x, y - 1.5, (x + 38.0).min(right), y + 1.5), 1.5);
             }
             if let Some(bitmap) = self.jobs[index].as_ref().and_then(|job| job.bitmap.as_ref())
             {
@@ -825,14 +846,14 @@ impl Painter
             }
             if let Some(layout) = laid.layout.as_ref()
             {
-                self.draw_inline_code(rt, &code_bg, layout, block, x, top + laid.text_y)?;
+                self.draw_inline_code(rt, &inline_bg, layout, block, x, top + laid.text_y)?;
                 self.draw_selection(rt, &select, layout, index, x, top + laid.text_y)?;
                 unsafe
                 {
                     rt.DrawTextLayout(
                         point(x, top + laid.text_y),
                         layout,
-                        &text_brush,
+                        if matches!(block.kind, Kind::Heading(_)) { &heading } else { &text_brush },
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                 }
@@ -846,33 +867,19 @@ impl Painter
         rt: &ID2D1HwndRenderTarget,
         brush: &ID2D1Brush,
         label: &str,
-        right: f32,
+        x: f32,
         top: f32,
+        width: f32,
     ) -> WinResult<()>
     {
-        let Some(fonts) = self.fonts.as_ref() else
-        {
-            return Ok(());
-        };
-        let utf16: Vec<u16> = label.encode_utf16().collect();
-        let layout = unsafe
-        {
-            self.dwrite.CreateTextLayout(&utf16, &fonts.caption, 160.0, 24.0)?
-        };
-        let width = unsafe
-        {
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics)?;
-            metrics.width
-        };
+        let Some(fonts) = self.fonts.as_ref() else { return Ok(()) };
+        if width <= 0.0 { return Ok(()); }
+        let utf16: Vec<u16> = label.chars().take(64).collect::<String>().encode_utf16().collect();
         unsafe
         {
-            rt.DrawTextLayout(
-                point(right - width, top),
-                &layout,
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
+            let layout = self.dwrite.CreateTextLayout(&utf16, &fonts.caption, width, 23.0 * self.scale)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            rt.DrawTextLayout(point(x, top), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         Ok(())
     }
@@ -895,8 +902,9 @@ impl Painter
         {
             for hit in hit_range(layout, run.start, run.length, x, y)?
             {
-                let box_rect = rect(hit.left - 1.0, hit.top, hit.left + hit.width + 1.0, hit.top + hit.height);
-                unsafe { rt.FillRectangle(&box_rect, brush) };
+                let inset = 2.0 * self.scale;
+                let area = rect(hit.left - 2.0, hit.top + inset, hit.left + hit.width + 2.0, hit.top + hit.height - inset);
+                fill_round(rt, brush, area, 4.0);
             }
         }
         Ok(())
@@ -940,7 +948,7 @@ impl Painter
         };
         let x = view.width - GUTTER + 4.0;
         let bar = rect(x, thumb_y, x + 5.0, thumb_y + thumb_h);
-        unsafe { rt.FillRectangle(&bar, &brush) };
+        fill_round(rt, &brush, bar, 2.5);
     }
 
     fn draw_find(
@@ -972,27 +980,40 @@ impl Painter
         }
         let status = if self.find_miss { "    没有匹配" } else { "" };
         let line = format!("查找   {}{}", self.find_query, status);
+        let show_hint = view.col > 460.0 * self.scale;
+        let hint_width = if show_hint { 184.0 * self.scale } else { 0.0 };
         let utf16: Vec<u16> = line.encode_utf16().collect();
         let layout = unsafe
         {
             self.dwrite
-                .CreateTextLayout(&utf16, &fonts.body, view.width - 220.0, FIND_H)?
+                .CreateTextLayout(&utf16, &fonts.body, (view.col - hint_width).max(1.0), FIND_H)?
         };
         unsafe
         {
-            rt.DrawTextLayout(point(MARGIN, view.view_h + 8.0), &layout, &text, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            if metrics.widthIncludingTrailingWhitespace > view.col - hint_width
+            {
+                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            }
+            rt.DrawTextLayout(point(view.origin_x, view.view_h), &layout, &text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
+        if !show_hint { return Ok(()); }
         let hint = "Enter 下一个    Esc 关闭";
         let hint16: Vec<u16> = hint.encode_utf16().collect();
         let hint_layout = unsafe
         {
             self.dwrite
-                .CreateTextLayout(&hint16, &fonts.caption, 210.0, FIND_H)?
+                .CreateTextLayout(&hint16, &fonts.caption, hint_width, FIND_H)?
         };
         unsafe
         {
+            hint_layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            hint_layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             rt.DrawTextLayout(
-                point(view.width - 220.0, view.view_h + 12.0),
+                point(view.origin_x + view.col - hint_width, view.view_h),
                 &hint_layout,
                 &muted,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -1060,26 +1081,16 @@ impl Painter
     fn make_fonts(&self) -> WinResult<Fonts>
     {
         let scale = self.scale;
-        let heading = vec![
-            text_format(&self.dwrite, "Microsoft YaHei UI", 28.0 * scale, true)?,
-            text_format(&self.dwrite, "Microsoft YaHei UI", 22.0 * scale, true)?,
-            text_format(&self.dwrite, "Microsoft YaHei UI", 18.5 * scale, true)?,
-            text_format(&self.dwrite, "Microsoft YaHei UI", 17.0 * scale, true)?,
-            text_format(&self.dwrite, "Microsoft YaHei UI", 16.0 * scale, true)?,
-            text_format(&self.dwrite, "Microsoft YaHei UI", 15.5 * scale, true)?,
-        ];
-        let hint = text_format(&self.dwrite, "Microsoft YaHei UI", 16.0 * scale, false)?;
-        unsafe
-        {
-            hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        }
+        let heading = HEADINGS.iter()
+            .map(|size| text_format(&self.dwrite, "Segoe UI", size * scale, true))
+            .collect::<WinResult<Vec<_>>>()?;
         Ok(Fonts
         {
-            body: text_format(&self.dwrite, "Microsoft YaHei UI", 17.0 * scale, false)?,
+            body: text_format(&self.dwrite, "Segoe UI", BODY_SIZE * scale, false)?,
             heading,
-            code: text_format(&self.dwrite, "Cascadia Mono", 15.0 * scale, false)?,
+            code: text_format(&self.dwrite, "Consolas", CODE_SIZE * scale, false)?,
             caption: text_format(&self.dwrite, "Microsoft YaHei UI", 12.5 * scale, false)?,
-            hint,
+            hint: text_format(&self.dwrite, "Segoe UI", 15.0, false)?,
         })
     }
 
@@ -1117,8 +1128,10 @@ impl Painter
         self.laid.clear();
         for block in &self.blocks
         {
-            let indent = block.indent as f32 * 22.0 + if block.quoted { 16.0 } else { 0.0 };
-            let text_h = estimate_height(block, col - indent, self.scale);
+            let pad = side_padding(block);
+            let depth = block.indent.saturating_sub(1) as f32;
+            let indent = pad + (depth * 22.0).min((col - 2.0 * pad - 80.0).max(0.0));
+            let text_h = estimate_height(block, col - indent - pad, self.scale);
             self.laid.push(Laid { indent, text_h, ..Default::default() });
         }
         self.laid_col = col;
@@ -1148,8 +1161,7 @@ impl Painter
             let block = &self.blocks[index];
             if line.layout.is_none() && !block.utf16.is_empty()
             {
-                let inner = if block.kind == Kind::Code { 20.0 } else { 0.0 };
-                let width = (view.col - line.indent - inner).max(40.0);
+                let width = (view.col - line.indent - side_padding(block)).max(1.0);
                 let layout = layout_block(&self.dwrite, block, format_for(fonts, block), width, self.scale, link)?;
                 if let Some(layout) = layout
                 {
@@ -1200,16 +1212,19 @@ impl Painter
         let end = range.end;
         for index in range
         {
-            let kind = self.blocks[index].kind;
-            let (pad_top, pad_bottom) = spacing(kind);
-            let inner = if kind == Kind::Code { 10.0 } else { 0.0 };
-            let (image_w, image_h) = self.image_dip(index, self.laid_col - self.laid[index].indent);
+            let block = &self.blocks[index];
+            let (mut pad_top, pad_bottom) = spacing(block.kind);
+            if index == 0 { pad_top = 0.0; }
+            let inner = if block.kind == Kind::Code { 12.0 } else if block.quoted { 10.0 } else { 0.0 };
+            let label = if block.lang.is_empty() { 0.0 } else { 24.0 * self.scale };
+            let width = self.laid_col - self.laid[index].indent - side_padding(block);
+            let (image_w, image_h) = self.image_dip(index, width);
             let laid = &mut self.laid[index];
             let gap = if image_h > 0.0 && laid.text_h > 0.0 { 6.0 } else { 0.0 };
             laid.y = y;
-            laid.text_y = pad_top + inner + image_h + gap;
+            laid.text_y = pad_top + inner + label + image_h + gap;
             laid.height = laid.text_y + laid.text_h + inner + pad_bottom;
-            laid.image_y = pad_top;
+            laid.image_y = pad_top + inner;
             laid.image_w = image_w;
             laid.image_h = image_h;
             y += laid.height;
@@ -1280,10 +1295,9 @@ impl Painter
         let width = px_to_dip(self.px_w as f32, self.dpi).max(1.0);
         let height = px_to_dip(self.px_h as f32, self.dpi).max(1.0);
         let find_h = if self.find_open { FIND_H } else { 0.0 };
-        let inner = (width - GUTTER).max(1.0);
-        let available = (inner - MARGIN * 2.0).max(80.0);
-        let col = available.min(COLUMN_MAX);
-        let origin_x = MARGIN + (available - col) * 0.5;
+        let margin = (width * 0.055).clamp(GUTTER + 2.0, 56.0);
+        let col = (width - 2.0 * margin).clamp(1.0, COLUMN_MAX);
+        let origin_x = (width - col) * 0.5;
         View
         {
             width,
@@ -1514,10 +1528,9 @@ fn estimate_height(block: &Block, width: f32, scale: f32) -> f32
     if block.utf16.is_empty() { return 0.0; }
     let size = match block.kind
     {
-        Kind::Heading(1) => 28.0,
-        Kind::Heading(2) => 22.0,
-        Kind::Code => 15.0,
-        _ => 17.0,
+        Kind::Heading(level) => HEADINGS[(level as usize - 1).min(5)],
+        Kind::Code => CODE_SIZE,
+        _ => BODY_SIZE,
     } * scale;
     let columns = (width.max(40.0) / (size * 0.65)).max(1.0);
     let mut rows = (block.utf16.len() as f32 / columns).ceil();
@@ -1525,20 +1538,28 @@ fn estimate_height(block: &Block, width: f32, scale: f32) -> f32
     {
         rows = rows.max(block.text.lines().count() as f32);
     }
-    rows * size * 1.35
+    rows * size * if matches!(block.kind, Kind::Heading(_)) { 1.36 } else { 1.65 }
+}
+
+fn side_padding(block: &Block) -> f32
+{
+    if block.kind == Kind::Code { CODE_PAD }
+    else if block.quoted { QUOTE_PAD }
+    else if block.kind == Kind::List { 6.0 }
+    else { 0.0 }
 }
 
 fn spacing(kind: Kind) -> (f32, f32)
 {
     match kind
     {
-        Kind::Heading(1) => (20.0, 8.0),
-        Kind::Heading(_) => (16.0, 6.0),
-        Kind::Code => (8.0, 12.0),
+        Kind::Heading(1) => (22.0, 24.0),
+        Kind::Heading(_) => (16.0, 9.0),
+        Kind::Code => (5.0, 15.0),
         Kind::Rule => (12.0, 12.0),
         Kind::Image => (8.0, 12.0),
-        Kind::List => (1.0, 3.0),
-        Kind::Paragraph => (1.0, 10.0),
+        Kind::List => (2.0, 4.0),
+        Kind::Paragraph => (2.0, 12.0),
     }
 }
 
@@ -1608,7 +1629,7 @@ unsafe fn apply_runs(
         };
         if run.bold
         {
-            layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+            layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
         }
         if run.italic
         {
@@ -1620,12 +1641,23 @@ unsafe fn apply_runs(
         }
         if run.code && !matches!(block.kind, Kind::Code)
         {
-            layout.SetFontFamilyName(w!("Cascadia Mono"), range)?;
-            layout.SetFontSize(15.0 * scale, range)?;
+            layout.SetFontFamilyName(w!("Consolas"), range)?;
+            layout.SetFontSize(CODE_SIZE * scale, range)?;
         }
-        if run.link.is_some()
+        let marker = block.kind == Kind::List && run.start == 0;
+        if run.link.is_some() || marker
         {
-            layout.SetUnderline(true, range)?;
+            if marker
+            {
+                layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
+                // 增加标记后的留白，不在复制和搜索的原文中插入空格。
+                if let Ok(extended) = layout.cast::<IDWriteTextLayout1>()
+                {
+                    let space = DWRITE_TEXT_RANGE { startPosition: run.length - 1, length: 1 };
+                    extended.SetCharacterSpacing(0.0, 6.0 * scale, 0.0, space)?;
+                }
+            }
+            if run.link.is_some() { layout.SetUnderline(true, range)?; }
             if let Some(brush) = link_brush
             {
                 if let Ok(effect) = brush.cast::<IUnknown>()
@@ -1753,13 +1785,15 @@ fn text_format(
         let format = factory.CreateTextFormat(
             PCWSTR(name.as_ptr()),
             None,
-            if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+            if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
             w!("zh-CN"),
         )?;
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        let line = if bold { 1.36 } else { 1.65 };
+        format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * line, size * (line * 0.5 + 0.36))?;
         Ok(format)
     }
 }
@@ -1770,15 +1804,18 @@ fn make_brushes(rt: &ID2D1HwndRenderTarget) -> WinResult<Brushes>
     {
         Ok(Brushes
         {
-            text: solid(rt, 36, 34, 31)?,
-            muted: solid(rt, 122, 116, 106)?,
-            code_bg: solid(rt, 235, 230, 220)?,
-            quote: solid(rt, 176, 154, 122)?,
-            link: solid(rt, 20, 84, 148)?,
-            select: solid(rt, 190, 214, 236)?,
-            rule: solid(rt, 210, 204, 194)?,
-            thumb: solid(rt, 176, 168, 154)?,
-            find_bg: solid(rt, 236, 231, 222)?,
+            text: solid(rt, 43, 53, 58)?,
+            heading: solid(rt, 14, 45, 55)?,
+            muted: solid(rt, 87, 107, 111)?,
+            code_bg: solid(rt, 239, 242, 242)?,
+            inline_bg: solid(rt, 231, 238, 237)?,
+            quote_bg: solid(rt, 232, 245, 240)?,
+            quote: solid(rt, 18, 149, 134)?,
+            link: solid(rt, 0, 111, 108)?,
+            select: solid(rt, 157, 222, 211)?,
+            rule: solid(rt, 210, 223, 220)?,
+            thumb: solid(rt, 161, 181, 180)?,
+            find_bg: solid(rt, 245, 248, 246)?,
         })
     }
 }
@@ -1802,6 +1839,12 @@ fn rgb(red: u8, green: u8, blue: u8) -> D2D1_COLOR_F
         b: blue as f32 / 255.0,
         a: 1.0,
     }
+}
+
+fn fill_round(rt: &ID2D1HwndRenderTarget, brush: &ID2D1Brush, rect: D2D_RECT_F, radius: f32)
+{
+    let area = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+    unsafe { rt.FillRoundedRectangle(&area, brush); }
 }
 
 fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F
@@ -1933,6 +1976,35 @@ mod tests
         let code_block = &p.laid[2001];
         assert!(p.scroll_y > code_block.y + p.view().view_h);
         assert!(code_block.y + code_block.height - p.scroll_y < p.view().view_h);
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_layout_keeps_code_and_quotes_inside_the_column() -> WinResult<()>
+    {
+        let mut p = long_reader("> 引用内容 wrapped text\n\n\x60\x60\x60rust\nlet example = 1234567890;\n\x60\x60\x60\n\n- \x60Ctrl + O\x60 打开")?;
+        for width in [280, 480, 1080, 1920]
+        {
+            p.px_w = width;
+            p.rebuild()?;
+            for scale in [0.85, 1.0, 1.8]
+            {
+                p.set_scale(scale)?;
+                let view = p.view();
+                assert!(view.col <= COLUMN_MAX);
+                assert!((view.origin_x * 2.0 + view.col - view.width).abs() < 0.01);
+                for (line, block) in p.laid.iter().zip(&p.blocks)
+                {
+                    let layout = line.layout.as_ref().unwrap();
+                    let right = line.indent + unsafe { layout.GetMaxWidth() };
+                    assert!(right + side_padding(block) <= view.col + 0.01);
+                }
+                let code = &p.laid[1];
+                assert!(code.text_y - code.image_y >= 23.0 * scale);
+                assert!(code.text_y + code.text_h < code.height);
+                assert_eq!(p.blocks[2].text, "• Ctrl + O 打开");
+            }
+        }
         Ok(())
     }
 
